@@ -81,6 +81,26 @@ powershell -ExecutionPolicy Bypass -File .\scripts\unregister-driver.ps1
 5. 打开 Dolby Atmos Renderer，输入设备选择 `**WAB130 ASIO Bridge**`。
 6. 确认信号按通道号一一对应（`Out n → In n`）。
 
+### 跨进程角色（防回环，满 130 路）
+
+DAW 与 Dolby Atmos Renderer **各启一个进程**、都选同一虚拟驱动时，若两边都对共享内存 **读+写**，监听/渲染结果会回灌进「上传」平面，形成回环或弄脏 Object 通道。若只希望 **DAW 单向供 130 路、Renderer 只取流并走自己的监听**，请为进程设置环境变量 **`WAB_BRIDGE_ROLE`**（在启动 DAW / DAR **之前** 生效）：
+
+| 取值（不区分大小写） | 进程 | 共享内存行为 |
+| ------------------ | ---- | ------------ |
+| `producer`（或 `upload` / `daw`） | DAW（播放端） | **只写** 130 路输出到 SHM；**不读** SHM（输入走机内桥接矩阵，避免读到 Renderer） |
+| `consumer`（或 `renderer` / `dar`） | Renderer | **只读** SHM 到 130 路输入；**不写回** SHM（监听仍可走下方「代理」到物理 ASIO） |
+| 未设置或 `bidirectional` / `legacy` / `both` | 任意 | 与旧版相同：**读+写** SHM（单进程调试或特殊用途） |
+
+示例（当前 PowerShell 会话先设角色再启动宿主；或写入系统/用户环境变量）：
+
+```powershell
+# Pro Tools / DAW 使用（发布 130 路到共享内存）
+$env:WAB_BRIDGE_ROLE = "producer"
+
+# Dolby Atmos Renderer 使用（从共享内存取 130 路，不把监听写回 SHM）
+$env:WAB_BRIDGE_ROLE = "consumer"
+```
+
 说明：
 
 - 首帧信号会带有约 **一个 ASIO 缓冲** 的延迟（预期行为）。  

@@ -284,6 +284,40 @@ static std::string toLower(std::string s)
     return s;
 }
 
+/** Cross-process SHM semantics: avoid DAW↔Renderer loopback when both use WAB130. */
+enum class WabBridgeRole
+{
+    /** Read + write shared audio (legacy / single-process tests). */
+    Bidirectional,
+    /** DAW / uplink: publish 130ch to SHM; inputs come from local bridge only, never read SHM. */
+    Producer,
+    /** Renderer / downlink: inputs from SHM; never write outputs back to SHM (monitor → hardware proxy only). */
+    Consumer,
+};
+
+static WabBridgeRole detectBridgeRoleFromEnv()
+{
+    const char* r = std::getenv("WAB_BRIDGE_ROLE");
+    if (r == nullptr || r[0] == '\0')
+    {
+        return WabBridgeRole::Bidirectional;
+    }
+    const std::string s = toLower(std::string(r));
+    if (s == "producer" || s == "upload" || s == "daw")
+    {
+        return WabBridgeRole::Producer;
+    }
+    if (s == "consumer" || s == "renderer" || s == "dar")
+    {
+        return WabBridgeRole::Consumer;
+    }
+    if (s == "bidirectional" || s == "legacy" || s == "both")
+    {
+        return WabBridgeRole::Bidirectional;
+    }
+    return WabBridgeRole::Bidirectional;
+}
+
 static bool readRegistryDriverName(std::string& out)
 {
     HKEY key{};
@@ -424,6 +458,7 @@ public:
         (void)sysHandle;
         loadProxyRoutingConfig();
         m_sharedEnabled = m_shared.open();
+        m_bridgeRole = detectBridgeRoleFromEnv();
         openHardwareDriver();
         m_active = true;
         return ASIOTrue;
@@ -1065,7 +1100,14 @@ private:
 
         if (m_sharedEnabled && m_shared.isReady())
         {
-            m_shared.read(m_inputPtrs, static_cast<std::size_t>(m_blockFrames));
+            if (m_bridgeRole == WabBridgeRole::Producer)
+            {
+                m_bridge.fetchHostInputs(m_inputPtrs, static_cast<std::size_t>(m_blockFrames));
+            }
+            else
+            {
+                m_shared.read(m_inputPtrs, static_cast<std::size_t>(m_blockFrames));
+            }
         }
         else
         {
@@ -1092,7 +1134,7 @@ private:
         }
 
         m_bridge.processHostOutputs(m_outputPtrs, static_cast<std::size_t>(m_blockFrames));
-        if (m_sharedEnabled && m_shared.isReady())
+        if (m_sharedEnabled && m_shared.isReady() && m_bridgeRole != WabBridgeRole::Consumer)
         {
             m_shared.write(m_outputPtrs, static_cast<std::size_t>(m_blockFrames));
         }
@@ -1196,6 +1238,7 @@ private:
     wab::AsioBridgeDriver m_bridge;
     SharedBridgeMemory m_shared;
     bool m_sharedEnabled{false};
+    WabBridgeRole m_bridgeRole{WabBridgeRole::Bidirectional};
 
     AsioDriverList m_hostList;
     IASIO* m_hwDriver{nullptr};
