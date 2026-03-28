@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <string>
 #include <thread>
@@ -22,6 +23,7 @@
 #include <ole2.h>
 #include <avrt.h>
 #include <mmsystem.h>
+#include <commctrl.h>
 #include "asiolist.h"
 #include "combase.h"
 #include "iasiodrv.h"
@@ -33,9 +35,36 @@ namespace wab_asio_detail
 constexpr long kNumInputs = 130;
 constexpr long kNumOutputs = 130;
 constexpr long kSharedMaxFrames = 2048;
-constexpr long kDefaultProxySrcStart = 0;    // output channel 1
-constexpr long kDefaultProxyDstStart = 0;    // hardware out 1
-constexpr long kDefaultProxyRouteCount = 12; // first 12 channels
+/** 代理主总线：虚拟 Out 111–126（0-based 110–125）→ 物理输出自 MAIN_DST 起 16 路。 */
+constexpr long kProxyMainVirtStart = 110;
+constexpr long kProxyMainChannels = 16;
+constexpr long kDefaultProxyMainHwDst = 0;
+
+/** 代理耳机：虚拟 Out 127–128（0-based 126–127）→ 物理输出自 HP_DST 起 2 路（默认与主总线同为物理 1–2，可改环境变量）。 */
+constexpr long kProxyHpVirtStart = 126;
+constexpr long kProxyHpChannels = 2;
+constexpr long kDefaultProxyHpHwDst = 0;
+
+static constexpr const char* kProxyRegSubkey = "Software\\WAB130\\Proxy";
+static constexpr const char* kProxyRegValueDriver = "DriverName";
+static constexpr const char* kRegMainVirt = "MainVirtStart";
+static constexpr const char* kRegMainHwDst = "MainHwDstStart";
+static constexpr const char* kRegMainCh = "MainChannels";
+static constexpr const char* kRegHpVirt = "HpVirtStart";
+static constexpr const char* kRegHpHwDst = "HpHwDstStart";
+static constexpr const char* kRegHpCh = "HpChannels";
+
+struct ProxyPanelResult
+{
+    bool accepted{false};
+    std::string driverName;
+    long mainVirtStart{kProxyMainVirtStart};
+    long mainHwDstStart{kDefaultProxyMainHwDst};
+    long mainChannels{kProxyMainChannels};
+    long hpVirtStart{kProxyHpVirtStart};
+    long hpHwDstStart{kDefaultProxyHpHwDst};
+    long hpChannels{kProxyHpChannels};
+};
 
 // {A2A51A2D-92B8-4B44-BB98-BE4AF124E84D}
 CLSID IID_ASIO_DRIVER = {0xa2a51a2d, 0x92b8, 0x4b44, {0xbb, 0x98, 0xbe, 0x4a, 0xf1, 0x24, 0xe8, 0x4d}};
@@ -253,6 +282,109 @@ static std::string toLower(std::string s)
         }
     }
     return s;
+}
+
+static bool readRegistryDriverName(std::string& out)
+{
+    HKEY key{};
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kProxyRegSubkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    char buf[256]{};
+    DWORD n = sizeof(buf);
+    DWORD t = 0;
+    const LONG e = RegQueryValueExA(key, kProxyRegValueDriver, nullptr, &t, reinterpret_cast<BYTE*>(buf), &n);
+    RegCloseKey(key);
+    if (e != ERROR_SUCCESS || t != REG_SZ || n == 0)
+    {
+        return false;
+    }
+    if (n > 0 && buf[n - 1] == '\0')
+    {
+        --n;
+    }
+    out.assign(buf, n);
+    return !out.empty();
+}
+
+static bool writeRegistryDriverName(const char* name)
+{
+    if (name == nullptr)
+    {
+        return false;
+    }
+    HKEY key{};
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, kProxyRegSubkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
+        ERROR_SUCCESS)
+    {
+        return false;
+    }
+    const DWORD len = static_cast<DWORD>(std::strlen(name) + 1U);
+    const LONG e = RegSetValueExA(key, kProxyRegValueDriver, 0, REG_SZ, reinterpret_cast<const BYTE*>(name), len);
+    RegCloseKey(key);
+    return e == ERROR_SUCCESS;
+}
+
+static bool readRegistryDword(const char* valueName, DWORD& out)
+{
+    HKEY key{};
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kProxyRegSubkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    DWORD t = 0;
+    DWORD cb = sizeof(out);
+    const LONG e = RegQueryValueExA(key, valueName, nullptr, &t, reinterpret_cast<BYTE*>(&out), &cb);
+    RegCloseKey(key);
+    return e == ERROR_SUCCESS && t == REG_DWORD && cb == sizeof(DWORD);
+}
+
+static long pickLong(const char* envKey, const char* regValue, long defaultVal)
+{
+    if (const char* ev = std::getenv(envKey); ev != nullptr && ev[0] != '\0')
+    {
+        char* end = nullptr;
+        const long n = std::strtol(ev, &end, 10);
+        if (end != ev)
+        {
+            return n;
+        }
+    }
+    DWORD dw = 0;
+    if (readRegistryDword(regValue, dw))
+    {
+        return static_cast<long>(dw);
+    }
+    return defaultVal;
+}
+
+static bool saveRegistryProxySettings(const ProxyPanelResult& r)
+{
+    HKEY key{};
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, kProxyRegSubkey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
+        ERROR_SUCCESS)
+    {
+        return false;
+    }
+    bool ok = true;
+    const LONG eDriver =
+        RegSetValueExA(key, kProxyRegValueDriver, 0, REG_SZ, reinterpret_cast<const BYTE*>(r.driverName.c_str()),
+                       static_cast<DWORD>(r.driverName.size() + 1U));
+    ok = ok && (eDriver == ERROR_SUCCESS);
+
+    auto putDw = [&](const char* name, long v) {
+        DWORD d = static_cast<DWORD>(v);
+        return RegSetValueExA(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&d), sizeof(d)) == ERROR_SUCCESS;
+    };
+    ok = ok && putDw(kRegMainVirt, r.mainVirtStart);
+    ok = ok && putDw(kRegMainHwDst, r.mainHwDstStart);
+    ok = ok && putDw(kRegMainCh, r.mainChannels);
+    ok = ok && putDw(kRegHpVirt, r.hpVirtStart);
+    ok = ok && putDw(kRegHpHwDst, r.hpHwDstStart);
+    ok = ok && putDw(kRegHpCh, r.hpChannels);
+    RegCloseKey(key);
+    return ok;
 }
 
 class WabAsio130 final : public IASIO, public CUnknown
@@ -575,30 +707,7 @@ public:
 
     ASIOError controlPanel() override
     {
-        std::string message = "Detected ASIO drivers:\n";
-        const long num = m_hostList.asioGetNumDev();
-        char name[128] = {};
-        for (long i = 0; i < num; ++i)
-        {
-            m_hostList.asioGetDriverName(static_cast<int>(i), name, static_cast<int>(sizeof(name)));
-            message += " - ";
-            message += name;
-            if (m_hwDriverId == i)
-            {
-                message += "  [selected]";
-            }
-            message += "\n";
-        }
-        message += "\nSet env WAB_PROXY_TARGET=<driver name>";
-        message += "\nSet env WAB_PROXY_SRC_START=<0-based virtual out start>";
-        message += "\nSet env WAB_PROXY_DST_START=<0-based hardware out start>";
-        message += "\nSet env WAB_PROXY_ROUTE_CHANNELS=<channel count>";
-        MessageBoxA(nullptr, message.c_str(), "WAB130 Proxy Driver List", MB_OK | MB_ICONINFORMATION);
-
-        if (m_hwDriver != nullptr)
-        {
-            return m_hwDriver->controlPanel();
-        }
+        showProxyControlPanel();
         return ASE_OK;
     }
 
@@ -633,23 +742,59 @@ public:
     }
 
 private:
+    friend bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result);
+    void showProxyControlPanel();
+
     void loadProxyRoutingConfig()
     {
-        m_proxySrcStart = readEnvLong("WAB_PROXY_SRC_START", kDefaultProxySrcStart);
-        m_proxyDstStart = readEnvLong("WAB_PROXY_DST_START", kDefaultProxyDstStart);
-        m_proxyRouteCount = readEnvLong("WAB_PROXY_ROUTE_CHANNELS", kDefaultProxyRouteCount);
+        m_mainVirtStart = pickLong("WAB_PROXY_MAIN_SRC_START", kRegMainVirt, kProxyMainVirtStart);
+        m_mainHwDstStart = pickLong("WAB_PROXY_MAIN_DST_START", kRegMainHwDst, kDefaultProxyMainHwDst);
+        m_mainChannels = pickLong("WAB_PROXY_MAIN_CHANNELS", kRegMainCh, kProxyMainChannels);
 
-        if (m_proxySrcStart < 0)
+        m_hpVirtStart = pickLong("WAB_PROXY_HP_SRC_START", kRegHpVirt, kProxyHpVirtStart);
+        m_hpHwDstStart = pickLong("WAB_PROXY_HP_DST_START", kRegHpHwDst, kDefaultProxyHpHwDst);
+        m_hpChannels = pickLong("WAB_PROXY_HP_CHANNELS", kRegHpCh, kProxyHpChannels);
+
+        if (m_mainVirtStart < 0)
         {
-            m_proxySrcStart = 0;
+            m_mainVirtStart = 0;
         }
-        if (m_proxyDstStart < 0)
+        if (m_mainVirtStart >= kNumOutputs)
         {
-            m_proxyDstStart = 0;
+            m_mainVirtStart = kNumOutputs - 1;
         }
-        if (m_proxyRouteCount < 1)
+        if (m_mainHwDstStart < 0)
         {
-            m_proxyRouteCount = 1;
+            m_mainHwDstStart = 0;
+        }
+        if (m_mainChannels < 0)
+        {
+            m_mainChannels = 0;
+        }
+        if (m_mainChannels > kProxyMainChannels)
+        {
+            m_mainChannels = kProxyMainChannels;
+        }
+
+        if (m_hpVirtStart < 0)
+        {
+            m_hpVirtStart = 0;
+        }
+        if (m_hpVirtStart >= kNumOutputs)
+        {
+            m_hpVirtStart = kNumOutputs - 1;
+        }
+        if (m_hpHwDstStart < 0)
+        {
+            m_hpHwDstStart = 0;
+        }
+        if (m_hpChannels < 0)
+        {
+            m_hpChannels = 0;
+        }
+        if (m_hpChannels > kProxyHpChannels)
+        {
+            m_hpChannels = kProxyHpChannels;
         }
     }
 
@@ -700,8 +845,15 @@ private:
     {
         closeHardwareDriver();
 
-        const char* env = std::getenv("WAB_PROXY_TARGET");
-        std::string requested = env ? std::string(env) : std::string();
+        std::string requested;
+        if (const char* env = std::getenv("WAB_PROXY_TARGET"); env != nullptr && env[0] != '\0')
+        {
+            requested = env;
+        }
+        else
+        {
+            (void)readRegistryDriverName(requested);
+        }
         const std::string requestedLower = toLower(requested);
 
         const long num = m_hostList.asioGetNumDev();
@@ -787,12 +939,28 @@ private:
         {
             return;
         }
-        const long requiredOut = m_proxyDstStart + m_proxyRouteCount;
-        long activeOut = outCh;
-        if (requiredOut > 0)
+        long maxHwEnd = 0;
+        if (m_mainChannels > 0)
         {
-            activeOut = (requiredOut < outCh) ? requiredOut : outCh;
+            const long end = m_mainHwDstStart + m_mainChannels;
+            if (end > maxHwEnd)
+            {
+                maxHwEnd = end;
+            }
         }
+        if (m_hpChannels > 0)
+        {
+            const long end = m_hpHwDstStart + m_hpChannels;
+            if (end > maxHwEnd)
+            {
+                maxHwEnd = end;
+            }
+        }
+        if (maxHwEnd <= 0)
+        {
+            return;
+        }
+        long activeOut = (maxHwEnd < outCh) ? maxHwEnd : outCh;
         if (activeOut <= 0)
         {
             return;
@@ -931,86 +1099,97 @@ private:
         proxyToHardware(doubleBufferIndex);
     }
 
+    void copyVirtualOutToHw(long srcCh, long dstCh, long doubleBufferIndex)
+    {
+        if (srcCh < 0 || srcCh >= kNumOutputs || dstCh < 0 || dstCh >= m_hwActiveOut)
+        {
+            return;
+        }
+        const float* src = m_outputPtrs[static_cast<std::size_t>(srcCh)];
+        if (src == nullptr)
+        {
+            return;
+        }
+        void* dst = m_hwBufferInfos[static_cast<std::size_t>(dstCh)].buffers[doubleBufferIndex == 0 ? 0 : 1];
+        if (dst == nullptr)
+        {
+            return;
+        }
+
+        const ASIOSampleType type = m_hwOutType[static_cast<std::size_t>(dstCh)];
+        if (type == ASIOSTFloat32LSB)
+        {
+            std::memcpy(dst, src, static_cast<std::size_t>(m_blockFrames) * sizeof(float));
+        }
+        else if (type == ASIOSTInt32LSB || type == ASIOSTInt32LSB24 || type == ASIOSTInt32LSB20 || type == ASIOSTInt32LSB18 ||
+                 type == ASIOSTInt32LSB16)
+        {
+            auto* out = static_cast<int32_t*>(dst);
+            for (long frame = 0; frame < m_blockFrames; ++frame)
+            {
+                out[frame] = static_cast<int32_t>(clampFloat(src[frame]) * 2147483647.0f);
+            }
+        }
+        else if (type == ASIOSTInt24LSB)
+        {
+            auto* out = static_cast<uint8_t*>(dst);
+            for (long frame = 0; frame < m_blockFrames; ++frame)
+            {
+                const int32_t v = static_cast<int32_t>(clampFloat(src[frame]) * 8388607.0f);
+                out[frame * 3 + 0] = static_cast<uint8_t>(v & 0xff);
+                out[frame * 3 + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
+                out[frame * 3 + 2] = static_cast<uint8_t>((v >> 16) & 0xff);
+            }
+        }
+        else if (type == ASIOSTInt16LSB)
+        {
+            auto* out = static_cast<int16_t*>(dst);
+            for (long frame = 0; frame < m_blockFrames; ++frame)
+            {
+                out[frame] = static_cast<int16_t>(clampFloat(src[frame]) * 32767.0f);
+            }
+        }
+        else
+        {
+            std::memset(dst, 0, static_cast<std::size_t>(m_blockFrames) * sizeof(float));
+        }
+    }
+
+    void proxyRouteSegment(long virtStart, long hwDstStart, long count, long doubleBufferIndex)
+    {
+        if (count <= 0)
+        {
+            return;
+        }
+        const long maxVirt = kNumOutputs - virtStart;
+        const long maxHw = m_hwActiveOut - hwDstStart;
+        long n = count;
+        if (n > maxVirt)
+        {
+            n = maxVirt;
+        }
+        if (n > maxHw)
+        {
+            n = maxHw;
+        }
+        if (n <= 0)
+        {
+            return;
+        }
+        for (long i = 0; i < n; ++i)
+        {
+            copyVirtualOutToHw(virtStart + i, hwDstStart + i, doubleBufferIndex);
+        }
+    }
+
     void proxyToHardware(long doubleBufferIndex)
     {
         if (!m_proxyReady || !m_proxyRunning)
         {
             return;
         }
-        const long availableSrc = kNumOutputs - m_proxySrcStart;
-        const long availableDst = m_hwActiveOut - m_proxyDstStart;
-        if (availableSrc <= 0 || availableDst <= 0)
-        {
-            return;
-        }
-        long routeCount = m_proxyRouteCount;
-        if (routeCount > availableSrc)
-        {
-            routeCount = availableSrc;
-        }
-        if (routeCount > availableDst)
-        {
-            routeCount = availableDst;
-        }
-        if (routeCount <= 0)
-        {
-            return;
-        }
-
-        for (long i = 0; i < routeCount; ++i)
-        {
-            const long srcCh = m_proxySrcStart + i;
-            const long dstCh = m_proxyDstStart + i;
-
-            const float* src = m_outputPtrs[static_cast<std::size_t>(srcCh)];
-            if (src == nullptr)
-            {
-                continue;
-            }
-            void* dst = m_hwBufferInfos[static_cast<std::size_t>(dstCh)].buffers[doubleBufferIndex == 0 ? 0 : 1];
-            if (dst == nullptr)
-            {
-                continue;
-            }
-
-            const ASIOSampleType type = m_hwOutType[static_cast<std::size_t>(dstCh)];
-            if (type == ASIOSTFloat32LSB)
-            {
-                std::memcpy(dst, src, static_cast<std::size_t>(m_blockFrames) * sizeof(float));
-            }
-            else if (type == ASIOSTInt32LSB || type == ASIOSTInt32LSB24 || type == ASIOSTInt32LSB20 || type == ASIOSTInt32LSB18 ||
-                     type == ASIOSTInt32LSB16)
-            {
-                auto* out = static_cast<int32_t*>(dst);
-                for (long i = 0; i < m_blockFrames; ++i)
-                {
-                    out[i] = static_cast<int32_t>(clampFloat(src[i]) * 2147483647.0f);
-                }
-            }
-            else if (type == ASIOSTInt24LSB)
-            {
-                auto* out = static_cast<uint8_t*>(dst);
-                for (long i = 0; i < m_blockFrames; ++i)
-                {
-                    const int32_t v = static_cast<int32_t>(clampFloat(src[i]) * 8388607.0f);
-                    out[i * 3 + 0] = static_cast<uint8_t>(v & 0xff);
-                    out[i * 3 + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
-                    out[i * 3 + 2] = static_cast<uint8_t>((v >> 16) & 0xff);
-                }
-            }
-            else if (type == ASIOSTInt16LSB)
-            {
-                auto* out = static_cast<int16_t*>(dst);
-                for (long i = 0; i < m_blockFrames; ++i)
-                {
-                    out[i] = static_cast<int16_t>(clampFloat(src[i]) * 32767.0f);
-                }
-            }
-            else
-            {
-                std::memset(dst, 0, static_cast<std::size_t>(m_blockFrames) * sizeof(float));
-            }
-        }
+        proxyRouteSegment(m_mainVirtStart, m_mainHwDstStart, m_mainChannels, doubleBufferIndex);
+        proxyRouteSegment(m_hpVirtStart, m_hpHwDstStart, m_hpChannels, doubleBufferIndex);
     }
 
 private:
@@ -1029,9 +1208,12 @@ private:
     std::vector<ASIOBufferInfo> m_hwBufferInfos{};
     std::vector<ASIOSampleType> m_hwOutType{};
     ASIOCallbacks m_hwCallbacks{};
-    long m_proxySrcStart{kDefaultProxySrcStart};
-    long m_proxyDstStart{kDefaultProxyDstStart};
-    long m_proxyRouteCount{kDefaultProxyRouteCount};
+    long m_mainVirtStart{kProxyMainVirtStart};
+    long m_mainHwDstStart{kDefaultProxyMainHwDst};
+    long m_mainChannels{kProxyMainChannels};
+    long m_hpVirtStart{kProxyHpVirtStart};
+    long m_hpHwDstStart{kDefaultProxyHpHwDst};
+    long m_hpChannels{kProxyHpChannels};
 
     bool m_active{false};
     bool m_started{false};
@@ -1060,6 +1242,418 @@ private:
     std::atomic<bool> m_shouldRun{false};
     std::thread m_audioThread;
 };
+
+enum PanelCtlIds : int
+{
+    IDC_PROXY_COMBO = 101,
+    IDC_TX_SR_VAL = 102,
+    IDC_TX_BUF_VAL = 103,
+    IDC_ED_MAIN_VIRT = 201,
+    IDC_ED_MAIN_DST = 202,
+    IDC_ED_MAIN_CH = 203,
+    IDC_ED_HP_VIRT = 204,
+    IDC_ED_HP_DST = 205,
+    IDC_ED_HP_CH = 206,
+};
+
+struct PanelState
+{
+    std::vector<std::string> drivers;
+    ProxyPanelResult* result{};
+    HWND combo{};
+    ASIOSampleRate displaySampleRate{48000.0};
+    long displayBlockFrames{1024};
+    std::string currentDriverName;
+    long initMainVirt{};
+    long initMainDst{};
+    long initMainCh{};
+    long initHpVirt{};
+    long initHpDst{};
+    long initHpCh{};
+};
+
+static std::wstring narrowToWideForPanel(const std::string& s)
+{
+    if (s.empty())
+    {
+        return L"";
+    }
+    const int n = MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, s.c_str(), -1, nullptr, 0);
+    if (n <= 0)
+    {
+        return L"";
+    }
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, MB_PRECOMPOSED, s.c_str(), -1, w.data(), n);
+    if (!w.empty() && w.back() == L'\0')
+    {
+        w.pop_back();
+    }
+    return w;
+}
+
+static bool parseEditLong(HWND ed, long minV, long maxV, long& outV)
+{
+    wchar_t buf[96]{};
+    if (GetWindowTextW(ed, buf, static_cast<int>(std::size(buf))) <= 0)
+    {
+        return false;
+    }
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(buf, &end, 10);
+    if (end == buf)
+    {
+        return false;
+    }
+    if (v < minV || v > maxV)
+    {
+        return false;
+    }
+    outV = v;
+    return true;
+}
+
+static void setEditLong(HWND dlg, int id, long v)
+{
+    wchar_t buf[32];
+    swprintf_s(buf, L"%ld", v);
+    SetWindowTextW(GetDlgItem(dlg, id), buf);
+}
+
+static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    PanelState* ps = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg)
+    {
+    case WM_CREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        auto* pst = reinterpret_cast<PanelState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pst));
+        ps = pst;
+        const HINSTANCE inst = cs->hInstance;
+        const HFONT uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        CreateWindowW(L"STATIC", L"采样率：", WS_CHILD | WS_VISIBLE, 12, 10, 72, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 88, 10, 380, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_SR_VAL)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"缓冲区（frames）：", WS_CHILD | WS_VISIBLE, 12, 34, 140, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 158, 34, 310, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_BUF_VAL)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"物理 ASIO 声卡：", WS_CHILD | WS_VISIBLE, 12, 60, 220, 18, hwnd, nullptr, inst, nullptr);
+        /** ComboBox 的创建高度必须是「收起时一行」的高度（约 21–26px）；过大将导致下拉框绘制异常。 */
+        pst->combo =
+            CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | CBS_AUTOHSCROLL,
+                          12, 80, 456, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROXY_COMBO)), inst, nullptr);
+        SendMessageW(pst->combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 18);
+
+        CreateWindowW(L"STATIC", L"主总线代理（0-based：虚拟起始 / 物理起始 / 通道数，默认对应虚拟 Out 111 起 16 路）", WS_CHILD | WS_VISIBLE,
+                      12, 112, 456, 28, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 144, 72, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 142, 56, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_VIRT)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 144, 64, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 142, 56, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_DST)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 144, 40, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 142, 48, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_CH)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"耳机代理（默认虚拟 Out 127–128）", WS_CHILD | WS_VISIBLE, 12, 174, 400, 18, hwnd, nullptr,
+                      inst, nullptr);
+        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 198, 72, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 196, 56, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_VIRT)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 198, 64, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 196, 56, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_DST)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 198, 40, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 196, 48, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_CH)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"提示：若设置了同名环境变量（WAB_PROXY_*），其优先级高于此处保存到注册表的值。", WS_CHILD | WS_VISIBLE,
+                      12, 228, 456, 36, hwnd, nullptr, inst, nullptr);
+
+        CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 268, 278, 88, 30, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 368, 278, 88, 30, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst, nullptr);
+
+        for (HWND ch = GetWindow(hwnd, GW_CHILD); ch != nullptr; ch = GetWindow(ch, GW_HWNDNEXT))
+        {
+            SendMessageW(ch, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
+        }
+
+        {
+            wchar_t rate[64];
+            swprintf_s(rate, L"%.1f Hz", pst->displaySampleRate);
+            SetWindowTextW(GetDlgItem(hwnd, IDC_TX_SR_VAL), rate);
+            wchar_t buf[64];
+            swprintf_s(buf, L"%ld", pst->displayBlockFrames);
+            SetWindowTextW(GetDlgItem(hwnd, IDC_TX_BUF_VAL), buf);
+        }
+
+        setEditLong(hwnd, IDC_ED_MAIN_VIRT, pst->initMainVirt);
+        setEditLong(hwnd, IDC_ED_MAIN_DST, pst->initMainDst);
+        setEditLong(hwnd, IDC_ED_MAIN_CH, pst->initMainCh);
+        setEditLong(hwnd, IDC_ED_HP_VIRT, pst->initHpVirt);
+        setEditLong(hwnd, IDC_ED_HP_DST, pst->initHpDst);
+        setEditLong(hwnd, IDC_ED_HP_CH, pst->initHpCh);
+
+        int sel = 0;
+        bool found = false;
+        for (std::size_t i = 0; i < pst->drivers.size(); ++i)
+        {
+            const std::wstring w = narrowToWideForPanel(pst->drivers[i]);
+            const LRESULT idx = SendMessageW(pst->combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(w.c_str()));
+            if (!found && idx >= 0 && pst->currentDriverName == pst->drivers[i])
+            {
+                sel = static_cast<int>(idx);
+                found = true;
+            }
+        }
+        if (!pst->drivers.empty())
+        {
+            SendMessageW(pst->combo, CB_SETCURSEL, static_cast<WPARAM>(found ? sel : 0), 0);
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        if (ps == nullptr)
+        {
+            ps = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        const int id = LOWORD(wParam);
+        if (id == IDOK)
+        {
+            if (ps == nullptr || ps->result == nullptr || ps->drivers.empty())
+            {
+                MessageBoxW(hwnd, L"未检测到可用的物理 ASIO 驱动。", L"WAB130", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            const LRESULT idx = SendMessageW(ps->combo, CB_GETCURSEL, 0, 0);
+            if (idx == CB_ERR || idx < 0 || static_cast<std::size_t>(idx) >= ps->drivers.size())
+            {
+                MessageBoxW(hwnd, L"请从下拉列表中选择一块声卡。", L"WAB130", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            long mv = 0;
+            long md = 0;
+            long mc = 0;
+            long hv = 0;
+            long hd = 0;
+            long hc = 0;
+            if (!parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_VIRT), 0, kNumOutputs - 1, mv) ||
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_DST), 0, 256, md) ||
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_CH), 0, kProxyMainChannels, mc) ||
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_VIRT), 0, kNumOutputs - 1, hv) ||
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_DST), 0, 256, hd) ||
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_CH), 0, kProxyHpChannels, hc))
+            {
+                MessageBoxW(hwnd, L"路由参数无效。请填写整数：主通道数 0–16，耳机通道数 0–2，虚拟起点 0–129。", L"WAB130",
+                            MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            ps->result->driverName = ps->drivers[static_cast<std::size_t>(idx)];
+            ps->result->mainVirtStart = mv;
+            ps->result->mainHwDstStart = md;
+            ps->result->mainChannels = mc;
+            ps->result->hpVirtStart = hv;
+            ps->result->hpHwDstStart = hd;
+            ps->result->hpChannels = hc;
+            ps->result->accepted = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == IDCANCEL)
+        {
+            if (ps != nullptr && ps->result != nullptr)
+            {
+                ps->result->accepted = false;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CLOSE: {
+        if (ps == nullptr)
+        {
+            ps = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        if (ps != nullptr && ps->result != nullptr)
+        {
+            ps->result->accepted = false;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_DESTROY: {
+        auto* pst = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        delete pst;
+        return 0;
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result)
+{
+    result.accepted = false;
+    if (drv == nullptr)
+    {
+        return false;
+    }
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_STANDARD_CLASSES;
+    (void)InitCommonControlsEx(&icc);
+
+    char name[128] = {};
+    const long num = drv->m_hostList.asioGetNumDev();
+    auto* ps = new PanelState{};
+    ps->result = &result;
+    ps->displaySampleRate = drv->m_sampleRate;
+    ps->displayBlockFrames = drv->m_blockFrames;
+    ps->currentDriverName = drv->m_hwDriverName;
+    ps->initMainVirt = drv->m_mainVirtStart;
+    ps->initMainDst = drv->m_mainHwDstStart;
+    ps->initMainCh = drv->m_mainChannels;
+    ps->initHpVirt = drv->m_hpVirtStart;
+    ps->initHpDst = drv->m_hpHwDstStart;
+    ps->initHpCh = drv->m_hpChannels;
+
+    for (long i = 0; i < num; ++i)
+    {
+        drv->m_hostList.asioGetDriverName(static_cast<int>(i), name, static_cast<int>(sizeof(name)));
+        const std::string cur(name);
+        if (cur == "WAB 130 ASIO Bridge" || cur == "WAB130 ASIO Bridge")
+        {
+            continue;
+        }
+        ps->drivers.push_back(cur);
+    }
+
+    HINSTANCE hi = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&ProxyPanelWndProc), &hi) == 0)
+    {
+        delete ps;
+        return false;
+    }
+
+    static const wchar_t kClass[] = L"WabAsio130ProxyPanelWnd";
+    static bool s_registered = false;
+    if (!s_registered)
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ProxyPanelWndProc;
+        wc.hInstance = hi;
+        wc.lpszClassName = kClass;
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        {
+            delete ps;
+            return false;
+        }
+        s_registered = true;
+    }
+
+    const int sw = GetSystemMetrics(SM_CXSCREEN);
+    const int sh = GetSystemMetrics(SM_CYSCREEN);
+    const int ww = 492;
+    const int wh = 360;
+    /** 不使用 WS_EX_CONTROLPARENT，避免部分宿主内下拉列表被错误裁剪或无法绘制。 */
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, kClass, L"WAB130 代理输出", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             (sw - ww) / 2, (sh - wh) / 2, ww, wh, owner, nullptr, hi, ps);
+
+    if (h == nullptr)
+    {
+        delete ps;
+        return false;
+    }
+
+    if (owner != nullptr)
+    {
+        EnableWindow(owner, FALSE);
+    }
+    ShowWindow(h, SW_SHOW);
+    UpdateWindow(h);
+    SetForegroundWindow(h);
+
+    MSG msg{};
+    while (IsWindow(h))
+    {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != 0)
+        {
+            if (msg.message == WM_QUIT)
+            {
+                PostQuitMessage(static_cast<int>(msg.wParam));
+                if (IsWindow(h))
+                {
+                    DestroyWindow(h);
+                }
+                goto panel_done;
+            }
+            if (!IsWindow(h))
+            {
+                goto panel_done;
+            }
+            if (IsDialogMessageW(h, &msg) == 0)
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if (!IsWindow(h))
+        {
+            break;
+        }
+        WaitMessage();
+    }
+
+panel_done:
+    if (owner != nullptr)
+    {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    return true;
+}
+
+void WabAsio130::showProxyControlPanel()
+{
+    ProxyPanelResult panel{};
+    const HWND owner = GetForegroundWindow();
+    if (!RunModalProxyPanel(owner, this, panel) || !panel.accepted)
+    {
+        return;
+    }
+    if (!saveRegistryProxySettings(panel))
+    {
+        MessageBoxW(nullptr, L"写入注册表失败。", L"WAB130", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    if (m_started)
+    {
+        MessageBoxW(nullptr, L"正在播放：设置已写入注册表。停止音频后重新加载本驱动或重启宿主后生效。", L"WAB130",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    loadProxyRoutingConfig();
+    closeHardwareDriver();
+    openHardwareDriver();
+    if (m_callbacks != nullptr)
+    {
+        configureHardwareBuffers();
+    }
+}
 
 } // namespace wab_asio_detail
 

@@ -31,6 +31,7 @@ if(WAB_BUILD_ASIO_DRIVER)
 
     add_library(wab_asio130 SHARED
         src/asio/WabAsio130.cpp
+        src/asio/WabAsio130.manifest
         src/asio/WabAsio130.def
         "${ASIO_SDK_DIR}/common/combase.cpp"
         "${ASIO_SDK_DIR}/common/debugmessage.cpp"
@@ -48,6 +49,6 @@ if(WAB_BUILD_ASIO_DRIVER)
 
     target_compile_definitions(wab_asio130 PRIVATE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(wab_asio130 PRIVATE /Zc:strictStrings-)
-    target_link_libraries(wab_asio130 PRIVATE wab_core ole32 avrt winmm)
+    target_link_libraries(wab_asio130 PRIVATE wab_core ole32 avrt winmm comctl32)
     set_target_properties(wab_asio130 PROPERTIES OUTPUT_NAME "WabAsio130")
 endif()
