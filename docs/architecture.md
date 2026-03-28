@@ -1,52 +1,52 @@
-# Architecture Plan
+# 架构说明
 
-## Goal
+## 目标
 
-Provide a strict "bridge-only" virtual ASIO endpoint:
+提供严格的「**仅桥接**」虚拟 ASIO 端点：
 
-- 130 output channels (written by DAW)
-- 130 input channels (read by Renderer)
-- direct, deterministic per-channel forwarding
+- **130 路输出**（由 DAW 写入）  
+- **130 路输入**（由 Renderer 读取）  
+- **确定性、按通道一一对应** 的转发
 
-## High-level components
+## 高层组件
 
-1. **ASIO Driver Layer**
-   - Implements ASIO driver lifecycle and callbacks
-   - Owns channel metadata (count, names, sample type)
-2. **Routing Core**
-   - Lock-aware channel ringbuffers
-   - One-to-one default mapping: `Out[n] -> In[n]`
-3. **Clock/Buffer Domain**
-   - Fixed block size per ASIO cycle
-   - Sample rate propagated from host start config
-4. **Diagnostics (minimal)**
-   - xrun counters
-   - start/stop transitions
+1. **ASIO 驱动层**  
+   实现 ASIO 驱动生命周期与回调；持有通道元数据（数量、名称、采样类型等）。
 
-## Why this architecture
+2. **路由核心**  
+   带锁的通道环形缓冲；默认映射：`Out[n] → In[n]`。
 
-- keeps audio transport logic testable without ASIO host
-- isolates SDK/licensed code in one module
-- makes channel scale (130) explicit in a central config
+3. **时钟/缓冲域**  
+   每个 ASIO 周期固定块大小；采样率随宿主启动配置传播。
 
-## Performance targets (initial)
+4. **诊断（极简）**  
+   xrun 计数；启停状态迁移。
 
-- callback path avoids heap allocations
-- no format conversion in real-time callback
-- bounded lock scope, preallocated buffers only
+## 为何采用该架构
 
-## Risks
+- 可在**无 ASIO 宿主**的情况下测试音频传输逻辑。  
+- 将 SDK/许可相关代码**隔离在单一模块**。  
+- 在集中配置中明确 **130 通道** 的规模假设。
 
-1. **Pro Tools and Dolby open semantics**
-   - some ASIO hosts are single-client only
-   - may require explicit multi-client model
-2. **ASIO SDK licensing/distribution**
-   - cannot redistribute SDK artifacts freely
-3. **Timing/glitch behavior**
-   - requires low-latency callback correctness on target machine
+## 性能目标（初期）
 
-## Definition of done (MVP)
+- 回调路径避免堆分配。  
+- 实时回调内**不做格式转换**。  
+- 锁粒度受限，缓冲区**预先分配**。
 
-- appears in Pro Tools Playback Engine list
-- appears in Dolby Atmos Renderer ASIO input selector
-- stable pass-through for 130 channels over 10+ minute run
+## 风险
+
+1. **Pro Tools 与 Dolby 的打开语义**  
+   部分 ASIO 宿主为**单客户端**；可能需要明确的多客户端模型。
+
+2. **ASIO SDK 许可与分发**  
+   不能随意再分发 SDK 产物。
+
+3. **时序/爆音**  
+   需在目标机器上验证低延迟回调的正确性。
+
+## MVP 完成标准
+
+- 出现在 Pro Tools **播放引擎**列表中。  
+- 出现在 Dolby Atmos Renderer **ASIO 输入**选择器中。  
+- **130 通道** 透传在 **10 分钟以上** 运行保持稳定。
