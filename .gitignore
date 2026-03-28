@@ -1,0 +1,15 @@
+build/
+build-*/
+.vs/
+*.VC.db
+*.VC.opendb
+*.suo
+*.user
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+third_party/asio_sdk/
