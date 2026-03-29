@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <memory>
 #include <string>
 #include <thread>
@@ -35,14 +36,15 @@ namespace wab_asio_detail
 constexpr long kNumInputs = 130;
 constexpr long kNumOutputs = 130;
 constexpr long kSharedMaxFrames = 2048;
-/** 代理主总线：虚拟 Out 111–126（0-based 110–125）→ 物理输出自 MAIN_DST 起 16 路。 */
-constexpr long kProxyMainVirtStart = 110;
+/** 代理主总线：默认虚拟 Out 1–16（0-based 0–15）→ 物理输出自 MAIN_DST 起 16 路，便于对照回环测试；生产可改用 env/注册表改到 111 起。 */
+constexpr long kProxyMainVirtStart = 0;
 constexpr long kProxyMainChannels = 16;
 constexpr long kDefaultProxyMainHwDst = 0;
 
-/** 代理耳机：虚拟 Out 127–128（0-based 126–127）→ 物理输出自 HP_DST 起 2 路（默认与主总线同为物理 1–2，可改环境变量）。 */
+/** 代理耳机：虚拟 Out 127–128（0-based 126–127）→ 物理输出自 HP_DST 起；默认 0 路，在 DAR 内自行跳线后可再打开。 */
 constexpr long kProxyHpVirtStart = 126;
-constexpr long kProxyHpChannels = 2;
+constexpr long kProxyHpChannelsMax = 2;
+constexpr long kDefaultProxyHpChannels = 0;
 constexpr long kDefaultProxyHpHwDst = 0;
 
 static constexpr const char* kProxyRegSubkey = "Software\\WAB130\\Proxy";
@@ -53,6 +55,8 @@ static constexpr const char* kRegMainCh = "MainChannels";
 static constexpr const char* kRegHpVirt = "HpVirtStart";
 static constexpr const char* kRegHpHwDst = "HpHwDstStart";
 static constexpr const char* kRegHpCh = "HpChannels";
+/** 0=自动检测, 1=Producer(DAW), 2=Consumer(Renderer), 3=Bidirectional */
+static constexpr const char* kRegBridgeRoleOverride = "BridgeRoleOverride";
 
 struct ProxyPanelResult
 {
@@ -63,7 +67,9 @@ struct ProxyPanelResult
     long mainChannels{kProxyMainChannels};
     long hpVirtStart{kProxyHpVirtStart};
     long hpHwDstStart{kDefaultProxyHpHwDst};
-    long hpChannels{kProxyHpChannels};
+    long hpChannels{kDefaultProxyHpChannels};
+    /** 0=auto, 1=Producer, 2=Consumer, 3=Bidirectional — HKCU\Software\WAB130\Proxy\BridgeRoleOverride */
+    DWORD bridgeRoleOverride{0};
 };
 
 // {A2A51A2D-92B8-4B44-BB98-BE4AF124E84D}
@@ -169,7 +175,8 @@ public:
 
     bool isReady() const { return m_header != nullptr && m_audio != nullptr && m_mutex != nullptr; }
 
-    void write(const std::vector<const float*>& outputs, std::size_t frames)
+    /** If zeroIfNoBuffer: nullptr host output clears that SHM channel; otherwise leaves prior samples. */
+    void write(const std::vector<const float*>& outputs, std::size_t frames, bool zeroIfNoBuffer)
     {
         if (!isReady())
         {
@@ -185,7 +192,7 @@ public:
             {
                 std::memcpy(dst, outputs[ch], copyFrames * sizeof(float));
             }
-            else
+            else if (zeroIfNoBuffer)
             {
                 std::memset(dst, 0, copyFrames * sizeof(float));
             }
@@ -295,25 +302,357 @@ enum class WabBridgeRole
     Consumer,
 };
 
-static WabBridgeRole detectBridgeRoleFromEnv()
+static std::wstring narrowToWideForPanel(const std::string& s);
+static std::wstring utf8ToWideForPanel(const char* s);
+
+#pragma pack(push, 8)
+struct HostPresenceSlotData
 {
-    const char* r = std::getenv("WAB_BRIDGE_ROLE");
-    if (r == nullptr || r[0] == '\0')
+    uint64_t tickLast;
+    uint32_t pid;
+    uint32_t active;
+    uint8_t role;
+    uint8_t _pad[3];
+    char exeUtf8[56];
+};
+struct HostPresenceFileData
+{
+    uint32_t magic;
+    uint32_t version;
+    HostPresenceSlotData slots[8];
+};
+#pragma pack(pop)
+
+class HostPresenceShm
+{
+public:
+    static HostPresenceShm& instance()
+    {
+        static HostPresenceShm s;
+        return s;
+    }
+
+    bool ensureOpen()
+    {
+        if (m_view != nullptr)
+        {
+            return true;
+        }
+        const char* mutexNames[] = {"Local\\WAB130_HOST_MUTEX", "WAB130_HOST_MUTEX", "Global\\WAB130_HOST_MUTEX"};
+        const char* mapNames[] = {"Local\\WAB130_HOST_PRESENCE", "WAB130_HOST_PRESENCE", "Global\\WAB130_HOST_PRESENCE"};
+        constexpr DWORD bytes = static_cast<DWORD>(sizeof(HostPresenceFileData));
+        for (int i = 0; i < 3; ++i)
+        {
+            m_mutex = CreateMutexA(nullptr, FALSE, mutexNames[i]);
+            if (m_mutex == nullptr)
+            {
+                continue;
+            }
+            m_mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, mapNames[i]);
+            if (m_mapping == nullptr)
+            {
+                CloseHandle(m_mutex);
+                m_mutex = nullptr;
+                continue;
+            }
+            m_view = MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+            if (m_view != nullptr)
+            {
+                break;
+            }
+            CloseHandle(m_mapping);
+            m_mapping = nullptr;
+            CloseHandle(m_mutex);
+            m_mutex = nullptr;
+        }
+        if (m_view == nullptr)
+        {
+            return false;
+        }
+        WaitForSingleObject(m_mutex, INFINITE);
+        auto* h = static_cast<HostPresenceFileData*>(m_view);
+        if (h->magic != 0x57414248U || h->version != 1U)
+        {
+            std::memset(m_view, 0, sizeof(HostPresenceFileData));
+            h->magic = 0x57414248U;
+            h->version = 1U;
+        }
+        ReleaseMutex(m_mutex);
+        return true;
+    }
+
+    int registerSlot(DWORD pid, WabBridgeRole role, const char* exeUtf8)
+    {
+        if (!ensureOpen())
+        {
+            return -1;
+        }
+        WaitForSingleObject(m_mutex, INFINITE);
+        auto* h = static_cast<HostPresenceFileData*>(m_view);
+        int slot = -1;
+        for (int i = 0; i < 8; ++i)
+        {
+            if (h->slots[i].active != 0U && h->slots[i].pid == pid)
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                if (h->slots[i].active == 0U)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot >= 0)
+        {
+            HostPresenceSlotData& s = h->slots[slot];
+            s.pid = pid;
+            s.active = 1U;
+            s.role = static_cast<uint8_t>(role);
+            std::memset(s.exeUtf8, 0, sizeof(s.exeUtf8));
+            if (exeUtf8 != nullptr)
+            {
+                std::strncpy(s.exeUtf8, exeUtf8, sizeof(s.exeUtf8) - 1U);
+            }
+            s.tickLast = GetTickCount64();
+        }
+        ReleaseMutex(m_mutex);
+        return slot;
+    }
+
+    void updateSlotRole(int slot, WabBridgeRole role)
+    {
+        if (!ensureOpen() || slot < 0 || slot >= 8)
+        {
+            return;
+        }
+        WaitForSingleObject(m_mutex, INFINITE);
+        auto* h = static_cast<HostPresenceFileData*>(m_view);
+        if (h->slots[slot].active != 0U)
+        {
+            h->slots[slot].role = static_cast<uint8_t>(role);
+        }
+        ReleaseMutex(m_mutex);
+    }
+
+    void unregisterSlot(int slot)
+    {
+        if (!ensureOpen() || slot < 0 || slot >= 8)
+        {
+            return;
+        }
+        WaitForSingleObject(m_mutex, INFINITE);
+        auto* h = static_cast<HostPresenceFileData*>(m_view);
+        std::memset(&h->slots[slot], 0, sizeof(HostPresenceSlotData));
+        ReleaseMutex(m_mutex);
+    }
+
+    void pulse(int slot)
+    {
+        if (!ensureOpen() || slot < 0 || slot >= 8 || m_view == nullptr)
+        {
+            return;
+        }
+        auto* h = static_cast<HostPresenceFileData*>(m_view);
+        if (h->slots[slot].active == 0U)
+        {
+            return;
+        }
+        (void)_InterlockedExchange64(reinterpret_cast<long long volatile*>(&h->slots[slot].tickLast),
+                                     static_cast<long long>(GetTickCount64()));
+    }
+
+    static const wchar_t* roleLabelUi(WabBridgeRole r)
+    {
+        switch (r)
+        {
+        case WabBridgeRole::Producer:
+            return L"Producer（发送/DAW）";
+        case WabBridgeRole::Consumer:
+            return L"Consumer（接收/Renderer）";
+        default:
+            return L"Bidirectional";
+        }
+    }
+
+    std::wstring formatStatusLines(DWORD myPid, WabBridgeRole myRole, const wchar_t* myExeBase)
+    {
+        std::wstring out;
+        const ULONGLONG now = GetTickCount64();
+        if (ensureOpen())
+        {
+            WaitForSingleObject(m_mutex, INFINITE);
+            const auto* h = static_cast<const HostPresenceFileData*>(m_view);
+            for (int i = 0; i < 8; ++i)
+            {
+                const HostPresenceSlotData& s = h->slots[i];
+                if (s.active == 0U || s.pid == 0U)
+                {
+                    continue;
+                }
+                if (now - s.tickLast > 5000ULL)
+                {
+                    continue;
+                }
+                const WabBridgeRole rr = static_cast<WabBridgeRole>(s.role);
+                wchar_t line[160]{};
+                const std::wstring exeW = utf8ToWideForPanel(s.exeUtf8);
+                swprintf_s(line, L"PID %lu  %ls  →  %ls", static_cast<unsigned long>(s.pid), exeW.c_str(), roleLabelUi(rr));
+                out += line;
+                out += L"\r\n";
+            }
+            ReleaseMutex(m_mutex);
+        }
+        wchar_t me[256]{};
+        swprintf_s(me, L"【本窗口】%ls  |  %ls", myExeBase != nullptr ? myExeBase : L"?", roleLabelUi(myRole));
+        out += me;
+        out += L"\r\n（其它进程 5s 内无心跳则不显示）";
+        return out;
+    }
+
+    void close()
+    {
+        if (m_view != nullptr)
+        {
+            UnmapViewOfFile(m_view);
+            m_view = nullptr;
+        }
+        if (m_mapping != nullptr)
+        {
+            CloseHandle(m_mapping);
+            m_mapping = nullptr;
+        }
+        if (m_mutex != nullptr)
+        {
+            CloseHandle(m_mutex);
+            m_mutex = nullptr;
+        }
+    }
+
+private:
+    HostPresenceShm() = default;
+
+    HANDLE m_mutex{nullptr};
+    HANDLE m_mapping{nullptr};
+    void* m_view{nullptr};
+};
+
+static bool readBridgeRoleOverrideRegistry(DWORD& out)
+{
+    HKEY key{};
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, kProxyRegSubkey, 0, KEY_READ, &key) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    DWORD t = 0;
+    DWORD cb = sizeof(out);
+    const LONG e =
+        RegQueryValueExA(key, kRegBridgeRoleOverride, nullptr, &t, reinterpret_cast<BYTE*>(&out), &cb);
+    RegCloseKey(key);
+    return e == ERROR_SUCCESS && t == REG_DWORD && cb == sizeof(DWORD);
+}
+
+static void widePathToLowerAscii(std::wstring& s)
+{
+    for (wchar_t& c : s)
+    {
+        if (c < 128)
+        {
+            c = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+        }
+    }
+}
+
+/** Explicit WAB_BRIDGE_ROLE or host image path: Pro Tools → producer; Dolby / Renderer installs → consumer. */
+static WabBridgeRole detectBridgeRole()
+{
+    if (const char* r = std::getenv("WAB_BRIDGE_ROLE"); r != nullptr && r[0] != '\0')
+    {
+        const std::string s = toLower(std::string(r));
+        if (s == "auto")
+        {
+            ; // fall through to host exe
+        }
+        else
+        {
+            if (s == "producer" || s == "upload" || s == "daw")
+            {
+                return WabBridgeRole::Producer;
+            }
+            if (s == "consumer" || s == "renderer" || s == "dar")
+            {
+                return WabBridgeRole::Consumer;
+            }
+            if (s == "bidirectional" || s == "legacy" || s == "both")
+            {
+                return WabBridgeRole::Bidirectional;
+            }
+            return WabBridgeRole::Bidirectional;
+        }
+    }
+
+    DWORD bro = 0;
+    if (readBridgeRoleOverrideRegistry(bro))
+    {
+        if (bro == 1U)
+        {
+            return WabBridgeRole::Producer;
+        }
+        if (bro == 2U)
+        {
+            return WabBridgeRole::Consumer;
+        }
+        if (bro == 3U)
+        {
+            return WabBridgeRole::Bidirectional;
+        }
+    }
+
+    wchar_t pathW[1024]{};
+    const DWORD n = GetModuleFileNameW(nullptr, pathW, static_cast<DWORD>(std::size(pathW)));
+    if (n == 0 || n >= static_cast<DWORD>(std::size(pathW)))
     {
         return WabBridgeRole::Bidirectional;
     }
-    const std::string s = toLower(std::string(r));
-    if (s == "producer" || s == "upload" || s == "daw")
+    std::wstring full(pathW);
+    widePathToLowerAscii(full);
+
+    const wchar_t* basePtr = pathW;
+    for (wchar_t* p = pathW; *p != L'\0'; ++p)
+    {
+        if (*p == L'\\' || *p == L'/')
+        {
+            basePtr = p + 1;
+        }
+    }
+    std::wstring exe(basePtr);
+    widePathToLowerAscii(exe);
+
+    if (full.find(L"pro tools") != std::wstring::npos || full.find(L"protools") != std::wstring::npos)
     {
         return WabBridgeRole::Producer;
     }
-    if (s == "consumer" || s == "renderer" || s == "dar")
+    /** `Renderer.exe` under `\\Dolby\\` must be consumer: bidirectional would write monitor outs into SHM. */
+    if (full.find(L"\\dolby\\") != std::wstring::npos || full.find(L"/dolby/") != std::wstring::npos)
     {
         return WabBridgeRole::Consumer;
     }
-    if (s == "bidirectional" || s == "legacy" || s == "both")
+    const bool hasDolby = exe.find(L"dolby") != std::wstring::npos;
+    const bool hasAtmos = exe.find(L"atmos") != std::wstring::npos;
+    const bool hasRenderer = exe.find(L"renderer") != std::wstring::npos;
+    if ((hasDolby && hasRenderer) || (hasAtmos && hasRenderer))
     {
-        return WabBridgeRole::Bidirectional;
+        return WabBridgeRole::Consumer;
+    }
+    if (exe == L"renderer.exe")
+    {
+        return WabBridgeRole::Consumer;
     }
     return WabBridgeRole::Bidirectional;
 }
@@ -417,6 +756,7 @@ static bool saveRegistryProxySettings(const ProxyPanelResult& r)
     ok = ok && putDw(kRegHpVirt, r.hpVirtStart);
     ok = ok && putDw(kRegHpHwDst, r.hpHwDstStart);
     ok = ok && putDw(kRegHpCh, r.hpChannels);
+    ok = ok && putDw(kRegBridgeRoleOverride, static_cast<long>(r.bridgeRoleOverride));
     RegCloseKey(key);
     return ok;
 }
@@ -458,9 +798,22 @@ public:
         (void)sysHandle;
         loadProxyRoutingConfig();
         m_sharedEnabled = m_shared.open();
-        m_bridgeRole = detectBridgeRoleFromEnv();
-        openHardwareDriver();
+        m_bridgeRole = detectBridgeRole();
+        const bool panelOnly = [] {
+            const char* e = std::getenv("WAB_PANEL_ONLY");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        m_initPanelOnly = panelOnly;
+        if (!panelOnly)
+        {
+            openHardwareDriver();
+        }
+        else
+        {
+            std::snprintf(m_errorMessage, sizeof(m_errorMessage), "Panel-only: physical ASIO not opened");
+        }
         m_active = true;
+        registerHostPresence();
         return ASIOTrue;
     }
 
@@ -636,30 +989,7 @@ public:
         }
         info->type = ASIOSTFloat32LSB;
         info->channelGroup = 0;
-        info->isActive = ASIOFalse;
-        const long channel = info->channel;
-        if (info->isInput)
-        {
-            for (long i = 0; i < m_activeInputs; ++i)
-            {
-                if (m_inMap[static_cast<std::size_t>(i)] == channel)
-                {
-                    info->isActive = ASIOTrue;
-                    break;
-                }
-            }
-        }
-        else
-        {
-            for (long i = 0; i < m_activeOutputs; ++i)
-            {
-                if (m_outMap[static_cast<std::size_t>(i)] == channel)
-                {
-                    info->isActive = ASIOTrue;
-                    break;
-                }
-            }
-        }
+        info->isActive = ASIOTrue;
         std::snprintf(info->name, sizeof(info->name), "%s %ld", info->isInput ? "In" : "Out", info->channel + 1);
         return ASE_OK;
     }
@@ -737,6 +1067,7 @@ public:
         m_activeInputs = 0;
         m_activeOutputs = 0;
         m_callbacks = nullptr;
+        unregisterHostPresence();
         return ASE_OK;
     }
 
@@ -745,6 +1076,11 @@ public:
         showProxyControlPanel();
         return ASE_OK;
     }
+
+    void panelPingPresence();
+    std::wstring panelBuildHostStatusText();
+    void panelReloadBridgeRoleFromRegistry();
+    float panelGetVuPeak(std::size_t ch) const;
 
     ASIOError future(long selector, void* opt) override
     {
@@ -779,6 +1115,9 @@ public:
 private:
     friend bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result);
     void showProxyControlPanel();
+    void registerHostPresence();
+    void unregisterHostPresence();
+    void updateVuPeaks();
 
     void loadProxyRoutingConfig()
     {
@@ -788,7 +1127,7 @@ private:
 
         m_hpVirtStart = pickLong("WAB_PROXY_HP_SRC_START", kRegHpVirt, kProxyHpVirtStart);
         m_hpHwDstStart = pickLong("WAB_PROXY_HP_DST_START", kRegHpHwDst, kDefaultProxyHpHwDst);
-        m_hpChannels = pickLong("WAB_PROXY_HP_CHANNELS", kRegHpCh, kProxyHpChannels);
+        m_hpChannels = pickLong("WAB_PROXY_HP_CHANNELS", kRegHpCh, kDefaultProxyHpChannels);
 
         if (m_mainVirtStart < 0)
         {
@@ -827,9 +1166,9 @@ private:
         {
             m_hpChannels = 0;
         }
-        if (m_hpChannels > kProxyHpChannels)
+        if (m_hpChannels > kProxyHpChannelsMax)
         {
-            m_hpChannels = kProxyHpChannels;
+            m_hpChannels = kProxyHpChannelsMax;
         }
     }
 
@@ -1133,12 +1472,24 @@ private:
             m_callbacks->bufferSwitch(doubleBufferIndex, ASIOFalse);
         }
 
+        updateVuPeaks();
+
         m_bridge.processHostOutputs(m_outputPtrs, static_cast<std::size_t>(m_blockFrames));
         if (m_sharedEnabled && m_shared.isReady() && m_bridgeRole != WabBridgeRole::Consumer)
         {
-            m_shared.write(m_outputPtrs, static_cast<std::size_t>(m_blockFrames));
+            bool zeroNullOutputs = false;
+            if (m_bridgeRole == WabBridgeRole::Producer)
+            {
+                const char* z = std::getenv("WAB_PRODUCER_ZERO_NULL_OUT");
+                zeroNullOutputs = (z != nullptr && z[0] != '\0' && z[0] != '0');
+            }
+            m_shared.write(m_outputPtrs, static_cast<std::size_t>(m_blockFrames), zeroNullOutputs);
         }
         proxyToHardware(doubleBufferIndex);
+        if (m_hostPresenceSlot >= 0)
+        {
+            HostPresenceShm::instance().pulse(m_hostPresenceSlot);
+        }
     }
 
     void copyVirtualOutToHw(long srcCh, long dstCh, long doubleBufferIndex)
@@ -1239,6 +1590,8 @@ private:
     SharedBridgeMemory m_shared;
     bool m_sharedEnabled{false};
     WabBridgeRole m_bridgeRole{WabBridgeRole::Bidirectional};
+    int m_hostPresenceSlot{-1};
+    std::array<std::atomic<float>, static_cast<std::size_t>(kNumOutputs)> m_vuPeak{};
 
     AsioDriverList m_hostList;
     IASIO* m_hwDriver{nullptr};
@@ -1256,9 +1609,10 @@ private:
     long m_mainChannels{kProxyMainChannels};
     long m_hpVirtStart{kProxyHpVirtStart};
     long m_hpHwDstStart{kDefaultProxyHpHwDst};
-    long m_hpChannels{kProxyHpChannels};
+    long m_hpChannels{kDefaultProxyHpChannels};
 
     bool m_active{false};
+    bool m_initPanelOnly{false};
     bool m_started{false};
     bool m_timeInfoMode{false};
     ASIOCallbacks* m_callbacks{nullptr};
@@ -1286,6 +1640,111 @@ private:
     std::thread m_audioThread;
 };
 
+void WabAsio130::registerHostPresence()
+{
+    wchar_t w[MAX_PATH]{};
+    (void)GetModuleFileNameW(nullptr, w, MAX_PATH);
+    const wchar_t* slash = wcsrchr(w, L'\\');
+    const wchar_t* base = slash != nullptr ? slash + 1 : w;
+    char utf8[96]{};
+    (void)WideCharToMultiByte(CP_UTF8, 0, base, -1, utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+    m_hostPresenceSlot = HostPresenceShm::instance().registerSlot(GetCurrentProcessId(), m_bridgeRole, utf8);
+}
+
+void WabAsio130::unregisterHostPresence()
+{
+    if (m_hostPresenceSlot >= 0)
+    {
+        HostPresenceShm::instance().unregisterSlot(m_hostPresenceSlot);
+        m_hostPresenceSlot = -1;
+    }
+}
+
+void WabAsio130::updateVuPeaks()
+{
+    constexpr float decay = 0.91f;
+    constexpr float eps = 1e-7f;
+    for (std::size_t ch = 0; ch < m_outputPtrs.size(); ++ch)
+    {
+        float peak = 0.f;
+        if (m_blockFrames > 0)
+        {
+            for (const float* p : {static_cast<const float*>(m_outputPtrs[ch]), static_cast<const float*>(m_inputPtrs[ch])})
+            {
+                if (p == nullptr)
+                {
+                    continue;
+                }
+                for (long f = 0; f < m_blockFrames; ++f)
+                {
+                    const float a = std::fabs(p[f]);
+                    if (a > peak)
+                    {
+                        peak = a;
+                    }
+                }
+            }
+        }
+        float prev = m_vuPeak[ch].load(std::memory_order_relaxed);
+        float v = (peak > prev * decay) ? peak : (prev * decay);
+        if (v < eps)
+        {
+            v = 0.f;
+        }
+        m_vuPeak[ch].store(v, std::memory_order_relaxed);
+    }
+}
+
+void WabAsio130::panelPingPresence()
+{
+    if (m_hostPresenceSlot >= 0)
+    {
+        HostPresenceShm::instance().pulse(m_hostPresenceSlot);
+    }
+}
+
+std::wstring WabAsio130::panelBuildHostStatusText()
+{
+    std::wstring out;
+    if (m_initPanelOnly)
+    {
+        out += L"【独立配置】未打开物理 ASIO；下方 VU/缓冲计数仅属本会话，不是正在放音的宿主进程。\r\n\r\n";
+    }
+    wchar_t pathW[MAX_PATH]{};
+    (void)GetModuleFileNameW(nullptr, pathW, MAX_PATH);
+    const wchar_t* basePtr = pathW;
+    for (wchar_t* p = pathW; *p != L'\0'; ++p)
+    {
+        if (*p == L'\\' || *p == L'/')
+        {
+            basePtr = p + 1;
+        }
+    }
+    out += HostPresenceShm::instance().formatStatusLines(GetCurrentProcessId(), m_bridgeRole, basePtr);
+    wchar_t diag[200]{};
+    swprintf_s(diag, L"\r\n—— ASIO 缓冲：Out %ld／%ld，In %ld／%ld。", m_activeOutputs, kNumOutputs, m_activeInputs, kNumInputs);
+    out += diag;
+    return out;
+}
+
+void WabAsio130::panelReloadBridgeRoleFromRegistry()
+{
+    m_bridgeRole = detectBridgeRole();
+    if (m_hostPresenceSlot >= 0)
+    {
+        HostPresenceShm::instance().updateSlotRole(m_hostPresenceSlot, m_bridgeRole);
+    }
+}
+
+float WabAsio130::panelGetVuPeak(std::size_t ch) const
+{
+    if (ch >= m_vuPeak.size())
+    {
+        return 0.f;
+    }
+    return m_vuPeak[ch].load(std::memory_order_relaxed);
+}
+
 enum PanelCtlIds : int
 {
     IDC_PROXY_COMBO = 101,
@@ -1297,16 +1756,26 @@ enum PanelCtlIds : int
     IDC_ED_HP_VIRT = 204,
     IDC_ED_HP_DST = 205,
     IDC_ED_HP_CH = 206,
+    IDC_ED_HOST_STATUS = 302,
+    IDC_ROLE_AUTO = 311,
+    IDC_ROLE_PRODUCER = 312,
+    IDC_ROLE_CONSUMER = 313,
+    IDC_ROLE_BIDIR = 314,
+    IDC_VU_METER = 321,
 };
 
 struct PanelState
 {
     std::vector<std::string> drivers;
     ProxyPanelResult* result{};
+    WabAsio130* drv{};
     HWND combo{};
+    HWND hostStatus{};
+    HWND vuMeter{};
     ASIOSampleRate displaySampleRate{48000.0};
     long displayBlockFrames{1024};
     std::string currentDriverName;
+    DWORD initBridgeRoleOverride{0};
     long initMainVirt{};
     long initMainDst{};
     long initMainCh{};
@@ -1314,6 +1783,64 @@ struct PanelState
     long initHpDst{};
     long initHpCh{};
 };
+
+static constexpr UINT_PTR kPanelTimerId = 1;
+
+static std::wstring utf8ToWideForPanel(const char* s)
+{
+    if (s == nullptr || s[0] == '\0')
+    {
+        return L"";
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 0)
+    {
+        return L"";
+    }
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+    if (!w.empty() && w.back() == L'\0')
+    {
+        w.pop_back();
+    }
+    return w;
+}
+
+static LRESULT CALLBACK VuMeterPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_PAINT)
+    {
+        PAINTSTRUCT ps{};
+        const HDC hdc = BeginPaint(hwnd, &ps);
+        auto* drv = reinterpret_cast<WabAsio130*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int cols = 26;
+        const int rows = 5;
+        constexpr int cell = 5;
+        constexpr int gap = 2;
+        const HBRUSH dim = CreateSolidBrush(RGB(48, 48, 52));
+        const HBRUSH lit = CreateSolidBrush(RGB(0, 200, 90));
+        const HBRUSH bg = CreateSolidBrush(RGB(28, 28, 30));
+        FillRect(hdc, &rc, bg);
+        for (int i = 0; i < 130; ++i)
+        {
+            const int c = i % cols;
+            const int r = i / cols;
+            const int x = rc.left + c * (cell + gap);
+            const int y = rc.top + r * (cell + gap);
+            RECT cellRc{x, y, x + cell, y + cell};
+            const float v = (drv != nullptr) ? drv->panelGetVuPeak(static_cast<std::size_t>(i)) : 0.f;
+            FillRect(hdc, &cellRc, (v > 1e-4f) ? lit : dim);
+        }
+        DeleteObject(dim);
+        DeleteObject(lit);
+        DeleteObject(bg);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
 
 static std::wstring narrowToWideForPanel(const std::string& s)
 {
@@ -1377,50 +1904,78 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         const HFONT uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
         CreateWindowW(L"STATIC", L"采样率：", WS_CHILD | WS_VISIBLE, 12, 10, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 88, 10, 380, 18, hwnd,
+        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 88, 10, 430, 18, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_SR_VAL)), inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"缓冲区（frames）：", WS_CHILD | WS_VISIBLE, 12, 34, 140, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 158, 34, 310, 18, hwnd,
+        CreateWindowW(L"STATIC", L"缓冲区（frames）：", WS_CHILD | WS_VISIBLE, 12, 34, 150, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 168, 34, 350, 18, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_BUF_VAL)), inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"物理 ASIO 声卡：", WS_CHILD | WS_VISIBLE, 12, 60, 220, 18, hwnd, nullptr, inst, nullptr);
-        /** ComboBox 的创建高度必须是「收起时一行」的高度（约 21–26px）；过大将导致下拉框绘制异常。 */
-        pst->combo =
-            CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | CBS_AUTOHSCROLL,
-                          12, 80, 456, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROXY_COMBO)), inst, nullptr);
-        SendMessageW(pst->combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 18);
+        CreateWindowW(L"STATIC", L"物理 ASIO 声卡：", WS_CHILD | WS_VISIBLE, 12, 58, 240, 18, hwnd, nullptr, inst, nullptr);
+        /** DROPDOWNLIST：CreateWindow 高度仅为「收起时」编辑框高度；下拉列表高度由字体与条目数决定。 */
+        pst->combo = CreateWindowW(
+            L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | CBS_AUTOHSCROLL, 12, 78,
+            508, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROXY_COMBO)), inst, nullptr);
+        SendMessageW(pst->combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 20);
 
-        CreateWindowW(L"STATIC", L"主总线代理（0-based：虚拟起始 / 物理起始 / 通道数，默认对应虚拟 Out 111 起 16 路）", WS_CHILD | WS_VISIBLE,
-                      12, 112, 456, 28, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 144, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 142, 56, 22, hwnd,
+        CreateWindowW(L"STATIC", L"宿主状态 (Host Status)", WS_CHILD | WS_VISIBLE, 12, 108, 480, 18, hwnd, nullptr, inst, nullptr);
+        pst->hostStatus =
+            CreateWindowW(L"EDIT", L"",
+                          WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_TABSTOP, 12, 128,
+                          508, 92, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HOST_STATUS)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"身份覆盖 (Identity) — 自动识别失败时手动指定本进程为 DAW 或 Renderer", WS_CHILD | WS_VISIBLE, 12, 226,
+                      508, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"BUTTON", L"自动（路径/环境变量）", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 12, 248,
+                      200, 18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_AUTO)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"发送端 (DAW / Producer)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 220, 248, 200,
+                      18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_PRODUCER)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"接收端 (Renderer / Consumer)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 12, 272, 240,
+                      18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_CONSUMER)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"双向 (Bidirectional)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 260, 272, 200, 18,
+                      hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_BIDIR)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"130 路峰值（绿=In/Out 缓冲有信号）", WS_CHILD | WS_VISIBLE, 12, 298, 508, 18, hwnd,
+                      nullptr, inst, nullptr);
+        pst->vuMeter =
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"Wab130ProxyVuMeter", L"", WS_CHILD | WS_VISIBLE, 12, 320, 188, 42, hwnd,
+                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_VU_METER)), inst, nullptr);
+        if (pst->drv != nullptr)
+        {
+            SetWindowLongPtrW(pst->vuMeter, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pst->drv));
+        }
+
+        CreateWindowW(L"STATIC", L"主总线代理（0-based：虚拟 / 物理 / 通道数）", WS_CHILD | WS_VISIBLE, 12, 372, 508, 18, hwnd, nullptr,
+                      inst, nullptr);
+        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 396, 72, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 394, 56, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_VIRT)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 144, 64, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 142, 56, 22, hwnd,
+        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 396, 64, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 394, 56, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_DST)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 144, 40, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 142, 48, 22, hwnd,
+        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 396, 40, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 394, 48, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_CH)), inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"耳机代理（默认虚拟 Out 127–128）", WS_CHILD | WS_VISIBLE, 12, 174, 400, 18, hwnd, nullptr,
+        CreateWindowW(L"STATIC", L"耳机代理（默认虚拟 Out 127–128）", WS_CHILD | WS_VISIBLE, 12, 424, 400, 18, hwnd, nullptr,
                       inst, nullptr);
-        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 198, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 196, 56, 22, hwnd,
+        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 448, 72, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 446, 56, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_VIRT)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 198, 64, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 196, 56, 22, hwnd,
+        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 448, 64, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 446, 56, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_DST)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 198, 40, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 196, 48, 22, hwnd,
+        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 448, 40, 18, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 446, 48, 22, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_CH)), inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"提示：若设置了同名环境变量（WAB_PROXY_*），其优先级高于此处保存到注册表的值。", WS_CHILD | WS_VISIBLE,
-                      12, 228, 456, 36, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"STATIC", L"提示：环境变量 WAB_PROXY_*、WAB_BRIDGE_ROLE 优先于注册表。", WS_CHILD | WS_VISIBLE, 12, 478, 508, 32,
+                      hwnd, nullptr, inst, nullptr);
 
-        CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 268, 278, 88, 30, hwnd,
+        CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 320, 518, 88, 28, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
-        CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 368, 278, 88, 30, hwnd,
+        CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 420, 518, 88, 28, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst, nullptr);
 
         for (HWND ch = GetWindow(hwnd, GW_CHILD); ch != nullptr; ch = GetWindow(ch, GW_HWNDNEXT))
@@ -1435,6 +1990,23 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             wchar_t buf[64];
             swprintf_s(buf, L"%ld", pst->displayBlockFrames);
             SetWindowTextW(GetDlgItem(hwnd, IDC_TX_BUF_VAL), buf);
+        }
+
+        if (pst->initBridgeRoleOverride == 1U)
+        {
+            CheckDlgButton(hwnd, IDC_ROLE_PRODUCER, BST_CHECKED);
+        }
+        else if (pst->initBridgeRoleOverride == 2U)
+        {
+            CheckDlgButton(hwnd, IDC_ROLE_CONSUMER, BST_CHECKED);
+        }
+        else if (pst->initBridgeRoleOverride == 3U)
+        {
+            CheckDlgButton(hwnd, IDC_ROLE_BIDIR, BST_CHECKED);
+        }
+        else
+        {
+            CheckDlgButton(hwnd, IDC_ROLE_AUTO, BST_CHECKED);
         }
 
         setEditLong(hwnd, IDC_ED_MAIN_VIRT, pst->initMainVirt);
@@ -1459,6 +2031,35 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         if (!pst->drivers.empty())
         {
             SendMessageW(pst->combo, CB_SETCURSEL, static_cast<WPARAM>(found ? sel : 0), 0);
+        }
+#if defined(CB_SETMINVISIBLE)
+        SendMessageW(pst->combo, CB_SETMINVISIBLE, 16, 0);
+#endif
+
+        if (pst->drv != nullptr && pst->hostStatus != nullptr)
+        {
+            SetWindowTextW(pst->hostStatus, pst->drv->panelBuildHostStatusText().c_str());
+        }
+        (void)SetTimer(hwnd, kPanelTimerId, 100, nullptr);
+        return 0;
+    }
+    case WM_TIMER: {
+        if (wParam != kPanelTimerId)
+        {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        auto* pss = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (pss != nullptr && pss->drv != nullptr)
+        {
+            pss->drv->panelPingPresence();
+            if (pss->hostStatus != nullptr)
+            {
+                SetWindowTextW(pss->hostStatus, pss->drv->panelBuildHostStatusText().c_str());
+            }
+            if (pss->vuMeter != nullptr)
+            {
+                InvalidateRect(pss->vuMeter, nullptr, FALSE);
+            }
         }
         return 0;
     }
@@ -1492,7 +2093,7 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_CH), 0, kProxyMainChannels, mc) ||
                 !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_VIRT), 0, kNumOutputs - 1, hv) ||
                 !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_DST), 0, 256, hd) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_CH), 0, kProxyHpChannels, hc))
+                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_CH), 0, kProxyHpChannelsMax, hc))
             {
                 MessageBoxW(hwnd, L"路由参数无效。请填写整数：主通道数 0–16，耳机通道数 0–2，虚拟起点 0–129。", L"WAB130",
                             MB_OK | MB_ICONWARNING);
@@ -1505,6 +2106,20 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             ps->result->hpVirtStart = hv;
             ps->result->hpHwDstStart = hd;
             ps->result->hpChannels = hc;
+            DWORD brid = 0;
+            if (IsDlgButtonChecked(hwnd, IDC_ROLE_PRODUCER) == BST_CHECKED)
+            {
+                brid = 1U;
+            }
+            else if (IsDlgButtonChecked(hwnd, IDC_ROLE_CONSUMER) == BST_CHECKED)
+            {
+                brid = 2U;
+            }
+            else if (IsDlgButtonChecked(hwnd, IDC_ROLE_BIDIR) == BST_CHECKED)
+            {
+                brid = 3U;
+            }
+            ps->result->bridgeRoleOverride = brid;
             ps->result->accepted = true;
             DestroyWindow(hwnd);
             return 0;
@@ -1533,6 +2148,7 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return 0;
     }
     case WM_DESTROY: {
+        (void)KillTimer(hwnd, kPanelTimerId);
         auto* pst = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         delete pst;
@@ -1560,6 +2176,7 @@ bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result)
     const long num = drv->m_hostList.asioGetNumDev();
     auto* ps = new PanelState{};
     ps->result = &result;
+    ps->drv = drv;
     ps->displaySampleRate = drv->m_sampleRate;
     ps->displayBlockFrames = drv->m_blockFrames;
     ps->currentDriverName = drv->m_hwDriverName;
@@ -1569,6 +2186,13 @@ bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result)
     ps->initHpVirt = drv->m_hpVirtStart;
     ps->initHpDst = drv->m_hpHwDstStart;
     ps->initHpCh = drv->m_hpChannels;
+    {
+        DWORD bro = 0;
+        if (readBridgeRoleOverrideRegistry(bro) && bro <= 3U)
+        {
+            ps->initBridgeRoleOverride = bro;
+        }
+    }
 
     for (long i = 0; i < num; ++i)
     {
@@ -1606,10 +2230,28 @@ bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result)
         s_registered = true;
     }
 
+    static const wchar_t kVuClass[] = L"Wab130ProxyVuMeter";
+    static bool s_vuReg = false;
+    if (!s_vuReg)
+    {
+        WNDCLASSEXW vwc{};
+        vwc.cbSize = sizeof(vwc);
+        vwc.lpfnWndProc = VuMeterPanelWndProc;
+        vwc.hInstance = hi;
+        vwc.lpszClassName = kVuClass;
+        vwc.hbrBackground = nullptr;
+        if (RegisterClassExW(&vwc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        {
+            delete ps;
+            return false;
+        }
+        s_vuReg = true;
+    }
+
     const int sw = GetSystemMetrics(SM_CXSCREEN);
     const int sh = GetSystemMetrics(SM_CYSCREEN);
-    const int ww = 492;
-    const int wh = 360;
+    const int ww = 548;
+    const int wh = 598;
     /** 不使用 WS_EX_CONTROLPARENT，避免部分宿主内下拉列表被错误裁剪或无法绘制。 */
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, kClass, L"WAB130 代理输出", WS_POPUP | WS_CAPTION | WS_SYSMENU,
                              (sw - ww) / 2, (sh - wh) / 2, ww, wh, owner, nullptr, hi, ps);
@@ -1689,6 +2331,7 @@ void WabAsio130::showProxyControlPanel()
         return;
     }
 
+    panelReloadBridgeRoleFromRegistry();
     loadProxyRoutingConfig();
     closeHardwareDriver();
     openHardwareDriver();
@@ -1699,6 +2342,37 @@ void WabAsio130::showProxyControlPanel()
 }
 
 } // namespace wab_asio_detail
+
+extern "C" HRESULT WINAPI Wab130_ShowConfigPanel(HWND owner)
+{
+    using namespace wab_asio_detail;
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool didCo = (hrCo == S_OK || hrCo == S_FALSE);
+    (void)_putenv_s("WAB_PANEL_ONLY", "1");
+    IASIO* asio = nullptr;
+    const HRESULT hr = CoCreateInstance(IID_ASIO_DRIVER, nullptr, CLSCTX_INPROC_SERVER, IID_ASIO_DRIVER,
+                                        reinterpret_cast<void**>(&asio));
+    if (FAILED(hr) || asio == nullptr)
+    {
+        MessageBoxW(owner, L"无法创建 WAB130 实例。请确认已用 regsvr32 注册 WabAsio130.dll。", L"WAB130", MB_OK | MB_ICONERROR);
+        (void)_putenv_s("WAB_PANEL_ONLY", "");
+        if (didCo)
+        {
+            CoUninitialize();
+        }
+        return hr;
+    }
+    asio->init(owner != nullptr ? owner : GetDesktopWindow());
+    asio->controlPanel();
+    asio->disposeBuffers();
+    (void)_putenv_s("WAB_PANEL_ONLY", "");
+    asio->Release();
+    if (didCo)
+    {
+        CoUninitialize();
+    }
+    return S_OK;
+}
 
 extern LONG RegisterAsioDriver(CLSID, char*, char*, char*, char*);
 extern LONG UnregisterAsioDriver(CLSID, char*, char*);

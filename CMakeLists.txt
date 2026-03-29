@@ -51,4 +51,14 @@ if(WAB_BUILD_ASIO_DRIVER)
     target_compile_options(wab_asio130 PRIVATE /Zc:strictStrings-)
     target_link_libraries(wab_asio130 PRIVATE wab_core ole32 avrt winmm comctl32)
     set_target_properties(wab_asio130 PROPERTIES OUTPUT_NAME "WabAsio130")
+
+    add_executable(wab130_panel WIN32 src/tools/Wab130PanelMain.cpp)
+    target_link_libraries(wab130_panel PRIVATE user32)
+    add_dependencies(wab130_panel wab_asio130)
+    add_custom_command(
+        TARGET wab130_panel
+        POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:wab_asio130>
+                $<TARGET_FILE_DIR:wab130_panel>)
 endif()

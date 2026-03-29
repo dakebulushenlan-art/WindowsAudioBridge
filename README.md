@@ -8,13 +8,11 @@
 
 ## 重要限制
 
-要交付**可用于生产的真实 ASIO 驱动**，本项目仍依赖以下条件（当前仓库未全部满足）：
+- **Steinberg ASIO SDK**（`third_party/asio_sdk`，许可与分发需自行合规）
+- **Pro Tools Studio + 第三方 ASIO**：Avid 对常见版本限制**同时约 64 路 I/O**；超出部分宿主不会 `ASIOCreateBuffers`，与驱动是否声明 130 路无关。满 130 路床到 Renderer 需 **Ultimate**（或文档中的 HD / DigiLink 等高路数方案）
+- 生产级部署仍需在目标宿主版本上完成稳定性与延迟验证
 
-- **Steinberg ASIO SDK**（需许可，通常需自行下载）
-- **明确的 Windows 驱动策略**（纯用户态 ASIO DLL，或内核虚拟端点 + ASIO 包装等）
-- 在**目标版本的 Pro Tools + Dolby Atmos Renderer** 上做兼容性验证
-
-当前阶段侧重：**架构说明**、**可编译的核心路由引擎**，再逐步接入真实 ASIO。
+当前阶段侧重：**架构说明**、核心路由与可选 **ASIO DLL**（`-DWAB_BUILD_ASIO_DRIVER=ON`）。
 
 ## 分阶段路线
 
@@ -36,7 +34,7 @@ cmake -S . -B build -G "Visual Studio 17 2022"
 cmake --build build --config Release
 ```
 
-当前构建会生成用于验证路由核心的**控制台程序**。真实 ASIO 驱动入口在接入 SDK 前有意保留为桩实现。
+默认只构建核心库与控制台示例；加上 `-DWAB_BUILD_ASIO_DRIVER=ON` 时同时构建 `WabAsio130.dll`。
 
 ## 构建 ASIO 驱动 DLL
 
@@ -72,6 +70,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\register-driver.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\unregister-driver.ps1
 ```
 
+### 不经过宿主、随时打开代理控制面板
+
+构建并注册当前 `WabAsio130.dll` 后，可运行与 DLL 同目录的 **`wab130_panel.exe`**（CMake 目标 `wab130_panel`，构建后会自动复制 DLL 到其输出目录）。该程序通过导出函数 `Wab130_ShowConfigPanel` 以「仅配置」方式拉起面板：**不打开物理 ASIO 设备**，避免与正在使用声卡的 Pro Tools / Renderer 抢独占；可改路由、身份覆盖并查看跨进程宿主状态。面板内 **130 路 VU** 仅反映此次临时会话，**实时排障请在正在放音的宿主里打开 ASIO 控制面板**。
+
+也可在快捷方式中指定：`"C:\path\to\wab130_panel.exe"`（须与已注册的 `WabAsio130.dll` 同目录或 PATH 可找到 DLL）。
+
 ## 功能自测清单（你的工作流）
 
 1. 使用 `-DWAB_BUILD_ASIO_DRIVER=ON` 完成构建。
@@ -83,21 +87,30 @@ powershell -ExecutionPolicy Bypass -File .\scripts\unregister-driver.ps1
 
 ### 跨进程角色（防回环，满 130 路）
 
-DAW 与 Dolby Atmos Renderer **各启一个进程**、都选同一虚拟驱动时，若两边都对共享内存 **读+写**，监听/渲染结果会回灌进「上传」平面，形成回环或弄脏 Object 通道。若只希望 **DAW 单向供 130 路、Renderer 只取流并走自己的监听**，请为进程设置环境变量 **`WAB_BRIDGE_ROLE`**（在启动 DAW / DAR **之前** 生效）：
+DAW 与 Dolby Atmos Renderer **各启一个进程**、都选同一虚拟驱动时，若两边都对共享内存 **读+写**，监听/渲染结果会回灌进「上传」平面，形成回环或弄脏 Object 通道。
 
-| 取值（不区分大小写） | 进程 | 共享内存行为 |
-| ------------------ | ---- | ------------ |
-| `producer`（或 `upload` / `daw`） | DAW（播放端） | **只写** 130 路输出到 SHM；**不读** SHM（输入走机内桥接矩阵，避免读到 Renderer） |
-| `consumer`（或 `renderer` / `dar`） | Renderer | **只读** SHM 到 130 路输入；**不写回** SHM（监听仍可走下方「代理」到物理 ASIO） |
-| 未设置或 `bidirectional` / `legacy` / `both` | 任意 | 与旧版相同：**读+写** SHM（单进程调试或特殊用途） |
+**默认自适应（推荐）**：不设环境变量时，按**加载驱动的宿主exe 名**自动选择角色（均为不区分大小写的小写匹配）：
 
-示例（当前 PowerShell 会话先设角色再启动宿主；或写入系统/用户环境变量）：
+- **完整镜像路径**（小写匹配）含 **`pro tools`** 或 **`protools`** → **producer**（含 `Pro Tools.exe` 安装路径）
+- **consumer**：路径含目录分隔的 **`\dolby\`** / **`/dolby/`**（解决仅有 `Renderer.exe`、文件名里无 dolby 的安装）；或 exe 名规则同前（`dolby`+`renderer`、`atmos`+`renderer`）；或文件名为 **`renderer.exe`**
+- 其它宿主 → **bidirectional**（读+写 SHM；未映射输出指针不覆盖 SHM 中已有数据）
+- 通道元数据：`channelGroup = 0`，`getChannelInfo.isActive` 对全部 130 路为真（便于在 I/O 列表里选用）
+- **Producer** 写入 SHM 时，宿主未提供指针的输出通道**默认保留**共享内存原样；若需对这些通道写零，在 Producer 进程设置 **`WAB_PRODUCER_ZERO_NULL_OUT=1`**
+
+仍可用 **`WAB_BRIDGE_ROLE`** 强制覆盖（在启动宿主**之前**生效）：
+
+| 取值（不区分大小写） | 共享内存行为 |
+| ------------------ | ------------ |
+| `producer` / `upload` / `daw` | **只写** SHM；**不读** SHM |
+| `consumer` / `renderer` / `dar` | **只读** SHM；**不写回** SHM |
+| `auto` | 忽略其它取值逻辑，**仅按 exe 名**推断（与「未设置」相同） |
+| `bidirectional` / `legacy` / `both` | **读+写** SHM |
+| 未设置 | **按 exe 自适应**（见上） |
+
+示例（仅当需要覆盖自动结果时）：
 
 ```powershell
-# Pro Tools / DAW 使用（发布 130 路到共享内存）
 $env:WAB_BRIDGE_ROLE = "producer"
-
-# Dolby Atmos Renderer 使用（从共享内存取 130 路，不把监听写回 SHM）
 $env:WAB_BRIDGE_ROLE = "consumer"
 ```
 
@@ -113,9 +126,9 @@ $env:WAB_BRIDGE_ROLE = "consumer"
 
 - 枚举本机已安装的 ASIO 驱动，并在后台加载**一台物理驱动**  
 - 在可用时，以物理驱动的回调作为**主时钟源**  
-- **同时**两段代理（设备物理输出不足时按实际路数截断）：  
-  - 虚拟 **Out 111–126**（16 路）→ 物理 ASIO 输出 **1–16**（0-based 目标起始默认 `0`，见 `WAB_PROXY_MAIN_DST_START`）  
-  - 虚拟 **Out 127–128**（2 路耳机）→ 物理 ASIO 输出 **1–2**（0-based 目标起始默认 `0`，与其它口冲突时用 `WAB_PROXY_HP_DST_START` 改）
+- **默认只开一段主代理**（便于测回环：虚拟 **Out 1–16** 直送物理 **1–16**；在 DAR 里也可改跳到 111 起等）：  
+  - 虚拟 **Out 1–16**（16 路，0-based 起始默认 `0`）→ 物理 ASIO 输出 **1–16**（`WAB_PROXY_MAIN_DST_START` 默认 `0`）  
+  - 虚拟 **Out 127–128**（耳机）→ 默认 **0 路**（不在驱动里抢物理口；需要时用 `WAB_PROXY_HP_*` 或控制面板打开，最多 2 路）
 - 跳线在 DAR 内完成，驱动不做矩阵跳线
 
 ### 控制面板（推荐）
@@ -147,12 +160,12 @@ $env:WAB_PROXY_TARGET = "RME Fireface USB ASIO"
 
 | 环境变量                       | 含义                             | 默认                                                      |
 | -------------------------- | ------------------------------ | ------------------------------------------------------- |
-| `WAB_PROXY_MAIN_SRC_START` | 主总线虚拟输出起始索引（对应 1-based 通道号 +1） | `110`（即 Out 111）                                        |
+| `WAB_PROXY_MAIN_SRC_START` | 主总线虚拟输出起始索引（0-based）           | `0`（即 Out 1 起 16 路）；Object 场景可设 `110`（Out 111）        |
 | `WAB_PROXY_MAIN_DST_START` | 主总线物理输出起始索引                    | `0`（物理 Out 1）                                           |
 | `WAB_PROXY_MAIN_CHANNELS`  | 主总线路数                          | `16`                                                    |
 | `WAB_PROXY_HP_SRC_START`   | 耳机虚拟输出起始索引                     | `126`（即 Out 127）                                        |
-| `WAB_PROXY_HP_DST_START`   | 耳机物理输出起始索引                     | `0`（物理 Out 1–2；与主总线 111–126 的前两路同目标，需用 DAR 调度或改此变量避免叠音） |
-| `WAB_PROXY_HP_CHANNELS`    | 耳机路数                           | `2`                                                     |
+| `WAB_PROXY_HP_DST_START`   | 耳机物理输出起始索引                     | `0`（物理 Out 1–2；与主代理前 two 路同目标时需改目标或关耳机代理） |
+| `WAB_PROXY_HP_CHANNELS`    | 耳机路数（0 关闭）                     | `0`                                                     |
 
 
 将耳机改到其它物理口（例如 17–18）的示例：
