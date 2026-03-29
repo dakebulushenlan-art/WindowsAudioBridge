@@ -516,6 +516,49 @@ public:
         return out;
     }
 
+    /** Comma-separated `exe (pid)` for live slots with this bridge role; `Idle` if none. */
+    std::wstring formatActiveExeListForRole(WabBridgeRole want)
+    {
+        if (!ensureOpen())
+        {
+            return L"Idle";
+        }
+        WaitForSingleObject(m_mutex, INFINITE);
+        const ULONGLONG now = GetTickCount64();
+        std::wstring out;
+        const auto* h = static_cast<const HostPresenceFileData*>(m_view);
+        for (int i = 0; i < 8; ++i)
+        {
+            const HostPresenceSlotData& s = h->slots[i];
+            if (s.active == 0U || s.pid == 0U)
+            {
+                continue;
+            }
+            if (now - s.tickLast > 5000ULL)
+            {
+                continue;
+            }
+            if (static_cast<WabBridgeRole>(s.role) != want)
+            {
+                continue;
+            }
+            const std::wstring exeW = utf8ToWideForPanel(s.exeUtf8);
+            wchar_t chunk[100]{};
+            swprintf_s(chunk, L"%ls (%lu)  ", exeW.c_str(), static_cast<unsigned long>(s.pid));
+            out += chunk;
+        }
+        ReleaseMutex(m_mutex);
+        while (!out.empty() && (out.back() == L' ' || out.back() == L'\t'))
+        {
+            out.pop_back();
+        }
+        if (out.empty())
+        {
+            return L"Idle";
+        }
+        return out;
+    }
+
     void close()
     {
         if (m_view != nullptr)
@@ -1078,7 +1121,6 @@ public:
     }
 
     void panelPingPresence();
-    std::wstring panelBuildHostStatusText();
     void panelReloadBridgeRoleFromRegistry();
     float panelGetVuPeak(std::size_t ch) const;
 
@@ -1111,6 +1153,11 @@ public:
         }
         return ASE_OK;
     }
+
+    bool panelIsPlaybackActive() const noexcept { return m_started; }
+    bool panelIsStandaloneConfig() const noexcept { return m_initPanelOnly; }
+    double panelSampleRate() const noexcept { return m_sampleRate; }
+    long panelBlockFrames() const noexcept { return m_blockFrames; }
 
 private:
     friend bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result);
@@ -1703,30 +1750,6 @@ void WabAsio130::panelPingPresence()
     }
 }
 
-std::wstring WabAsio130::panelBuildHostStatusText()
-{
-    std::wstring out;
-    if (m_initPanelOnly)
-    {
-        out += L"【独立配置】未打开物理 ASIO；下方 VU/缓冲计数仅属本会话，不是正在放音的宿主进程。\r\n\r\n";
-    }
-    wchar_t pathW[MAX_PATH]{};
-    (void)GetModuleFileNameW(nullptr, pathW, MAX_PATH);
-    const wchar_t* basePtr = pathW;
-    for (wchar_t* p = pathW; *p != L'\0'; ++p)
-    {
-        if (*p == L'\\' || *p == L'/')
-        {
-            basePtr = p + 1;
-        }
-    }
-    out += HostPresenceShm::instance().formatStatusLines(GetCurrentProcessId(), m_bridgeRole, basePtr);
-    wchar_t diag[200]{};
-    swprintf_s(diag, L"\r\n—— ASIO 缓冲：Out %ld／%ld，In %ld／%ld。", m_activeOutputs, kNumOutputs, m_activeInputs, kNumInputs);
-    out += diag;
-    return out;
-}
-
 void WabAsio130::panelReloadBridgeRoleFromRegistry()
 {
     m_bridgeRole = detectBridgeRole();
@@ -1748,15 +1771,18 @@ float WabAsio130::panelGetVuPeak(std::size_t ch) const
 enum PanelCtlIds : int
 {
     IDC_PROXY_COMBO = 101,
-    IDC_TX_SR_VAL = 102,
-    IDC_TX_BUF_VAL = 103,
     IDC_ED_MAIN_VIRT = 201,
     IDC_ED_MAIN_DST = 202,
     IDC_ED_MAIN_CH = 203,
     IDC_ED_HP_VIRT = 204,
     IDC_ED_HP_DST = 205,
     IDC_ED_HP_CH = 206,
-    IDC_ED_HOST_STATUS = 302,
+    IDC_TX_DASH_MODE = 401,
+    IDC_TX_DASH_PROD = 402,
+    IDC_TX_DASH_CONS = 403,
+    IDC_TX_DASH_ENG = 404,
+    IDC_CHK_ROUTE_MAIN = 411,
+    IDC_CHK_ROUTE_HP = 412,
     IDC_ROLE_AUTO = 311,
     IDC_ROLE_PRODUCER = 312,
     IDC_ROLE_CONSUMER = 313,
@@ -1770,8 +1796,8 @@ struct PanelState
     ProxyPanelResult* result{};
     WabAsio130* drv{};
     HWND combo{};
-    HWND hostStatus{};
     HWND vuMeter{};
+    HFONT fontDashEng{nullptr};
     ASIOSampleRate displaySampleRate{48000.0};
     long displayBlockFrames{1024};
     std::string currentDriverName;
@@ -1815,10 +1841,22 @@ static LRESULT CALLBACK VuMeterPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         auto* drv = reinterpret_cast<WabAsio130*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        const int cols = 26;
-        const int rows = 5;
-        constexpr int cell = 5;
+        constexpr int cols = 26;
+        constexpr int rows = 5;
         constexpr int gap = 2;
+        const int rw = static_cast<int>(rc.right - rc.left);
+        const int rh = static_cast<int>(rc.bottom - rc.top);
+        int cellW = (rw - gap * (cols - 1)) / cols;
+        int cellH = (rh - gap * (rows - 1)) / rows;
+        if (cellW < 2)
+        {
+            cellW = 2;
+        }
+        if (cellH < 2)
+        {
+            cellH = 2;
+        }
+        const int cell = (cellW < cellH) ? cellW : cellH;
         const HBRUSH dim = CreateSolidBrush(RGB(48, 48, 52));
         const HBRUSH lit = CreateSolidBrush(RGB(0, 200, 90));
         const HBRUSH bg = CreateSolidBrush(RGB(28, 28, 30));
@@ -1890,6 +1928,75 @@ static void setEditLong(HWND dlg, int id, long v)
     SetWindowTextW(GetDlgItem(dlg, id), buf);
 }
 
+/** Registry/driver uses 0-based channel indices; panel edits are 1-based for user display. */
+static void setRouteStartEditUi(HWND dlg, int id, long zeroBased)
+{
+    setEditLong(dlg, id, zeroBased + 1);
+}
+
+static void panelSetMappingRowEnabled(HWND hwnd, bool mainOn, bool hpOn)
+{
+    const UINT mainIds[] = {IDC_ED_MAIN_VIRT, IDC_ED_MAIN_DST, IDC_ED_MAIN_CH};
+    const UINT hpIds[] = {IDC_ED_HP_VIRT, IDC_ED_HP_DST, IDC_ED_HP_CH};
+    for (UINT id : mainIds)
+    {
+        EnableWindow(GetDlgItem(hwnd, static_cast<int>(id)), mainOn ? TRUE : FALSE);
+    }
+    for (UINT id : hpIds)
+    {
+        EnableWindow(GetDlgItem(hwnd, static_cast<int>(id)), hpOn ? TRUE : FALSE);
+    }
+}
+
+static void panelRefreshDashboard(HWND dlg, PanelState* ps)
+{
+    if (dlg == nullptr || ps == nullptr)
+    {
+        return;
+    }
+    WabAsio130* drv = ps->drv;
+    HWND hm = GetDlgItem(dlg, IDC_TX_DASH_MODE);
+    if (hm != nullptr)
+    {
+        if (drv != nullptr && drv->panelIsStandaloneConfig())
+        {
+            SetWindowTextW(hm, L"当前：独立配置窗口（非正在播放的 ASIO 宿主）");
+            ShowWindow(hm, SW_SHOW);
+        }
+        else
+        {
+            SetWindowTextW(hm, L"");
+            ShowWindow(hm, SW_HIDE);
+        }
+    }
+    {
+        std::wstring t = L"Producer（发送）： ";
+        t += HostPresenceShm::instance().formatActiveExeListForRole(WabBridgeRole::Producer);
+        SetWindowTextW(GetDlgItem(dlg, IDC_TX_DASH_PROD), t.c_str());
+    }
+    {
+        std::wstring t = L"Consumer（接收）： ";
+        t += HostPresenceShm::instance().formatActiveExeListForRole(WabBridgeRole::Consumer);
+        SetWindowTextW(GetDlgItem(dlg, IDC_TX_DASH_CONS), t.c_str());
+    }
+    wchar_t eng[168]{};
+    if (drv != nullptr)
+    {
+        const double sr = drv->panelSampleRate();
+        long bf = drv->panelBlockFrames();
+        if (bf <= 0)
+        {
+            bf = ps->displayBlockFrames;
+        }
+        swprintf_s(eng, L"%ls  %.0f Hz  ·  %ld frames", drv->panelIsPlaybackActive() ? L"●" : L"○", sr, bf);
+    }
+    else
+    {
+        wcscpy_s(eng, L"○  — Hz  ·  — frames");
+    }
+    SetWindowTextW(GetDlgItem(dlg, IDC_TX_DASH_ENG), eng);
+}
+
 static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     PanelState* ps = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1903,79 +2010,81 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         const HINSTANCE inst = cs->hInstance;
         const HFONT uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
-        CreateWindowW(L"STATIC", L"采样率：", WS_CHILD | WS_VISIBLE, 12, 10, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 88, 10, 430, 18, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_SR_VAL)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"A — 全局状态 (Dashboard)", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, 8, 4, 528, 112, hwnd, nullptr, inst,
+                      nullptr);
 
-        CreateWindowW(L"STATIC", L"缓冲区（frames）：", WS_CHILD | WS_VISIBLE, 12, 34, 150, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 168, 34, 350, 18, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_BUF_VAL)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 18, 18, 508, 14, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_DASH_MODE)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"Producer（发送）： Idle", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 18, 34, 508, 16, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_DASH_PROD)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"Consumer（接收）： Idle", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 18, 52, 508, 16, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_DASH_CONS)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"○  — Hz  ·  — frames", WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 18, 72, 508, 28, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TX_DASH_ENG)), inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"物理 ASIO 声卡：", WS_CHILD | WS_VISIBLE, 12, 58, 240, 18, hwnd, nullptr, inst, nullptr);
-        /** DROPDOWNLIST：CreateWindow 高度仅为「收起时」编辑框高度；下拉列表高度由字体与条目数决定。 */
+        CreateWindowW(L"BUTTON", L"B — 物理声卡代理 (Hardware Proxy)", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, 8, 122, 528, 210, hwnd,
+                      nullptr, inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"ASIO 输出设备", WS_CHILD | WS_VISIBLE, 18, 140, 200, 16, hwnd, nullptr, inst, nullptr);
         pst->combo = CreateWindowW(
             L"COMBOBOX", L"",
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | CBS_AUTOHSCROLL, 12, 78,
-            508, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROXY_COMBO)), inst, nullptr);
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | CBS_AUTOHSCROLL, 18, 158, 508,
+            200, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROXY_COMBO)), inst, nullptr);
         SendMessageW(pst->combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 20);
 
-        CreateWindowW(L"STATIC", L"宿主状态 (Host Status)", WS_CHILD | WS_VISIBLE, 12, 108, 480, 18, hwnd, nullptr, inst, nullptr);
-        pst->hostStatus =
-            CreateWindowW(L"EDIT", L"",
-                          WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_TABSTOP, 12, 128,
-                          508, 92, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HOST_STATUS)), inst, nullptr);
-
-        CreateWindowW(L"STATIC", L"身份覆盖 (Identity) — 自动识别失败时手动指定本进程为 DAW 或 Renderer", WS_CHILD | WS_VISIBLE, 12, 226,
-                      508, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"BUTTON", L"自动（路径/环境变量）", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 12, 248,
-                      200, 18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_AUTO)), inst, nullptr);
-        CreateWindowW(L"BUTTON", L"发送端 (DAW / Producer)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 220, 248, 200,
-                      18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_PRODUCER)), inst, nullptr);
-        CreateWindowW(L"BUTTON", L"接收端 (Renderer / Consumer)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 12, 272, 240,
-                      18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_CONSUMER)), inst, nullptr);
-        CreateWindowW(L"BUTTON", L"双向 (Bidirectional)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 260, 272, 200, 18,
-                      hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_BIDIR)), inst, nullptr);
-
-        CreateWindowW(L"STATIC", L"130 路峰值（绿=In/Out 缓冲有信号）", WS_CHILD | WS_VISIBLE, 12, 298, 508, 18, hwnd,
+        CreateWindowW(L"STATIC", L"路由（界面为 1-based Out 编号；写入注册表为 0-based）", WS_CHILD | WS_VISIBLE, 18, 184, 420, 16, hwnd,
                       nullptr, inst, nullptr);
+
+        CreateWindowW(L"BUTTON", L"主总线", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 18, 204, 88, 20, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ROUTE_MAIN)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"虚拟 Out", WS_CHILD | WS_VISIBLE, 112, 206, 56, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 170, 202, 44, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_VIRT)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"物理 Out", WS_CHILD | WS_VISIBLE, 220, 206, 56, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 280, 202, 44, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_DST)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"路数", WS_CHILD | WS_VISIBLE, 330, 206, 36, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 368, 202, 40, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_CH)), inst, nullptr);
+
+        CreateWindowW(L"BUTTON", L"耳机", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 18, 232, 88, 20, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_ROUTE_HP)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"虚拟 Out", WS_CHILD | WS_VISIBLE, 112, 234, 56, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 170, 230, 44, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_VIRT)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"物理 Out", WS_CHILD | WS_VISIBLE, 220, 234, 56, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 280, 230, 44, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_DST)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"路数", WS_CHILD | WS_VISIBLE, 330, 234, 36, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 368, 230, 40, 22, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_CH)), inst, nullptr);
+
+        CreateWindowW(L"STATIC", L"桥接身份（本机 WAB 角色）", WS_CHILD | WS_VISIBLE, 18, 260, 200, 16, hwnd, nullptr, inst, nullptr);
+        CreateWindowW(L"BUTTON", L"自动", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP, 18, 278, 72, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_AUTO)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"Producer", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 96, 278, 88, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_PRODUCER)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"Consumer", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 190, 278, 96, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_CONSUMER)), inst, nullptr);
+        CreateWindowW(L"BUTTON", L"双向", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, 292, 278, 72, 18, hwnd,
+                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ROLE_BIDIR)), inst, nullptr);
+
+        CreateWindowW(L"BUTTON", L"C — 130 路活动 (Signal Matrix)", BS_GROUPBOX | WS_CHILD | WS_VISIBLE, 8, 338, 528, 124, hwnd, nullptr,
+                      inst, nullptr);
         pst->vuMeter =
-            CreateWindowExW(WS_EX_CLIENTEDGE, L"Wab130ProxyVuMeter", L"", WS_CHILD | WS_VISIBLE, 12, 320, 188, 42, hwnd,
+            CreateWindowExW(WS_EX_CLIENTEDGE, L"Wab130ProxyVuMeter", L"", WS_CHILD | WS_VISIBLE, 18, 356, 508, 98, hwnd,
                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_VU_METER)), inst, nullptr);
         if (pst->drv != nullptr)
         {
             SetWindowLongPtrW(pst->vuMeter, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pst->drv));
         }
 
-        CreateWindowW(L"STATIC", L"主总线代理（0-based：虚拟 / 物理 / 通道数）", WS_CHILD | WS_VISIBLE, 12, 372, 508, 18, hwnd, nullptr,
-                      inst, nullptr);
-        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 396, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 394, 56, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_VIRT)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 396, 64, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 394, 56, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_DST)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 396, 40, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 394, 48, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MAIN_CH)), inst, nullptr);
+        CreateWindowW(L"STATIC", L"环境变量 WAB_PROXY_* / WAB_BRIDGE_ROLE 优先于注册表。", WS_CHILD | WS_VISIBLE, 8, 468, 528, 14, hwnd,
+                      nullptr, inst, nullptr);
 
-        CreateWindowW(L"STATIC", L"耳机代理（默认虚拟 Out 127–128）", WS_CHILD | WS_VISIBLE, 12, 424, 400, 18, hwnd, nullptr,
-                      inst, nullptr);
-        CreateWindowW(L"STATIC", L"虚拟 src", WS_CHILD | WS_VISIBLE, 12, 448, 72, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 88, 446, 56, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_VIRT)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"物理 dst", WS_CHILD | WS_VISIBLE, 156, 448, 64, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 228, 446, 56, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_DST)), inst, nullptr);
-        CreateWindowW(L"STATIC", L"通道", WS_CHILD | WS_VISIBLE, 296, 448, 40, 18, hwnd, nullptr, inst, nullptr);
-        CreateWindowW(L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_RIGHT, 340, 446, 48, 22, hwnd,
-                      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_HP_CH)), inst, nullptr);
-
-        CreateWindowW(L"STATIC", L"提示：环境变量 WAB_PROXY_*、WAB_BRIDGE_ROLE 优先于注册表。", WS_CHILD | WS_VISIBLE, 12, 478, 508, 32,
-                      hwnd, nullptr, inst, nullptr);
-
-        CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 320, 518, 88, 28, hwnd,
+        CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 344, 488, 88, 26, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
-        CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 420, 518, 88, 28, hwnd,
+        CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 440, 488, 88, 26, hwnd,
                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst, nullptr);
 
         for (HWND ch = GetWindow(hwnd, GW_CHILD); ch != nullptr; ch = GetWindow(ch, GW_HWNDNEXT))
@@ -1983,13 +2092,12 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             SendMessageW(ch, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont), TRUE);
         }
 
+        pst->fontDashEng =
+            CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        if (pst->fontDashEng != nullptr)
         {
-            wchar_t rate[64];
-            swprintf_s(rate, L"%.1f Hz", pst->displaySampleRate);
-            SetWindowTextW(GetDlgItem(hwnd, IDC_TX_SR_VAL), rate);
-            wchar_t buf[64];
-            swprintf_s(buf, L"%ld", pst->displayBlockFrames);
-            SetWindowTextW(GetDlgItem(hwnd, IDC_TX_BUF_VAL), buf);
+            SendMessageW(GetDlgItem(hwnd, IDC_TX_DASH_ENG), WM_SETFONT, reinterpret_cast<WPARAM>(pst->fontDashEng), TRUE);
         }
 
         if (pst->initBridgeRoleOverride == 1U)
@@ -2009,12 +2117,15 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             CheckDlgButton(hwnd, IDC_ROLE_AUTO, BST_CHECKED);
         }
 
-        setEditLong(hwnd, IDC_ED_MAIN_VIRT, pst->initMainVirt);
-        setEditLong(hwnd, IDC_ED_MAIN_DST, pst->initMainDst);
-        setEditLong(hwnd, IDC_ED_MAIN_CH, pst->initMainCh);
-        setEditLong(hwnd, IDC_ED_HP_VIRT, pst->initHpVirt);
-        setEditLong(hwnd, IDC_ED_HP_DST, pst->initHpDst);
-        setEditLong(hwnd, IDC_ED_HP_CH, pst->initHpCh);
+        CheckDlgButton(hwnd, IDC_CHK_ROUTE_MAIN, pst->initMainCh > 0 ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hwnd, IDC_CHK_ROUTE_HP, pst->initHpCh > 0 ? BST_CHECKED : BST_UNCHECKED);
+        setRouteStartEditUi(hwnd, IDC_ED_MAIN_VIRT, pst->initMainVirt);
+        setRouteStartEditUi(hwnd, IDC_ED_MAIN_DST, pst->initMainDst);
+        setEditLong(hwnd, IDC_ED_MAIN_CH, pst->initMainCh > 0 ? pst->initMainCh : kProxyMainChannels);
+        setRouteStartEditUi(hwnd, IDC_ED_HP_VIRT, pst->initHpVirt);
+        setRouteStartEditUi(hwnd, IDC_ED_HP_DST, pst->initHpDst);
+        setEditLong(hwnd, IDC_ED_HP_CH, pst->initHpCh > 0 ? pst->initHpCh : kProxyHpChannelsMax);
+        panelSetMappingRowEnabled(hwnd, pst->initMainCh > 0, pst->initHpCh > 0);
 
         int sel = 0;
         bool found = false;
@@ -2036,10 +2147,7 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         SendMessageW(pst->combo, CB_SETMINVISIBLE, 16, 0);
 #endif
 
-        if (pst->drv != nullptr && pst->hostStatus != nullptr)
-        {
-            SetWindowTextW(pst->hostStatus, pst->drv->panelBuildHostStatusText().c_str());
-        }
+        panelRefreshDashboard(hwnd, pst);
         (void)SetTimer(hwnd, kPanelTimerId, 100, nullptr);
         return 0;
     }
@@ -2049,14 +2157,14 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         auto* pss = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (pss != nullptr && pss->drv != nullptr)
+        if (pss != nullptr)
         {
-            pss->drv->panelPingPresence();
-            if (pss->hostStatus != nullptr)
+            if (pss->drv != nullptr)
             {
-                SetWindowTextW(pss->hostStatus, pss->drv->panelBuildHostStatusText().c_str());
+                pss->drv->panelPingPresence();
             }
-            if (pss->vuMeter != nullptr)
+            panelRefreshDashboard(hwnd, pss);
+            if (pss->vuMeter != nullptr && pss->drv != nullptr)
             {
                 InvalidateRect(pss->vuMeter, nullptr, FALSE);
             }
@@ -2069,6 +2177,13 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             ps = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         const int id = LOWORD(wParam);
+        if (id == IDC_CHK_ROUTE_MAIN || id == IDC_CHK_ROUTE_HP)
+        {
+            const bool mainOn = IsDlgButtonChecked(hwnd, IDC_CHK_ROUTE_MAIN) == BST_CHECKED;
+            const bool hpOn = IsDlgButtonChecked(hwnd, IDC_CHK_ROUTE_HP) == BST_CHECKED;
+            panelSetMappingRowEnabled(hwnd, mainOn, hpOn);
+            return 0;
+        }
         if (id == IDOK)
         {
             if (ps == nullptr || ps->result == nullptr || ps->drivers.empty())
@@ -2082,22 +2197,61 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 MessageBoxW(hwnd, L"请从下拉列表中选择一块声卡。", L"WAB130", MB_OK | MB_ICONWARNING);
                 return 0;
             }
+            const bool mainOn = IsDlgButtonChecked(hwnd, IDC_CHK_ROUTE_MAIN) == BST_CHECKED;
+            const bool hpOn = IsDlgButtonChecked(hwnd, IDC_CHK_ROUTE_HP) == BST_CHECKED;
             long mv = 0;
             long md = 0;
             long mc = 0;
             long hv = 0;
             long hd = 0;
             long hc = 0;
-            if (!parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_VIRT), 0, kNumOutputs - 1, mv) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_DST), 0, 256, md) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_CH), 0, kProxyMainChannels, mc) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_VIRT), 0, kNumOutputs - 1, hv) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_DST), 0, 256, hd) ||
-                !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_CH), 0, kProxyHpChannelsMax, hc))
+            if (mainOn)
             {
-                MessageBoxW(hwnd, L"路由参数无效。请填写整数：主通道数 0–16，耳机通道数 0–2，虚拟起点 0–129。", L"WAB130",
-                            MB_OK | MB_ICONWARNING);
-                return 0;
+                long uiMv = 0;
+                long uiMd = 0;
+                long uiMc = 0;
+                if (!parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_VIRT), 1, kNumOutputs, uiMv) ||
+                    !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_DST), 1, 256, uiMd) ||
+                    !parseEditLong(GetDlgItem(hwnd, IDC_ED_MAIN_CH), 1, kProxyMainChannels, uiMc))
+                {
+                    MessageBoxW(hwnd,
+                                L"主总线路由无效。虚拟/物理 Out 须为 ≥1 的整数；路数 1–16（界面为 1-based Out 编号）。",
+                                L"WAB130", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                mv = uiMv - 1;
+                md = uiMd - 1;
+                mc = uiMc;
+            }
+            if (hpOn)
+            {
+                long uiHv = 0;
+                long uiHd = 0;
+                long uiHc = 0;
+                if (!parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_VIRT), 1, kNumOutputs, uiHv) ||
+                    !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_DST), 1, 256, uiHd) ||
+                    !parseEditLong(GetDlgItem(hwnd, IDC_ED_HP_CH), 1, kProxyHpChannelsMax, uiHc))
+                {
+                    MessageBoxW(hwnd,
+                                L"耳机路由无效。虚拟/物理 Out 须为 ≥1；路数 1–2（界面为 1-based Out 编号）。", L"WAB130",
+                                MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                hv = uiHv - 1;
+                hd = uiHd - 1;
+                hc = uiHc;
+            }
+            if (!mainOn)
+            {
+                mv = 0;
+                md = 0;
+                mc = 0;
+            }
+            if (!hpOn)
+            {
+                hv = 0;
+                hd = 0;
+                hc = 0;
             }
             ps->result->driverName = ps->drivers[static_cast<std::size_t>(idx)];
             ps->result->mainVirtStart = mv;
@@ -2150,6 +2304,11 @@ static LRESULT CALLBACK ProxyPanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     case WM_DESTROY: {
         (void)KillTimer(hwnd, kPanelTimerId);
         auto* pst = reinterpret_cast<PanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (pst != nullptr && pst->fontDashEng != nullptr)
+        {
+            DeleteObject(pst->fontDashEng);
+            pst->fontDashEng = nullptr;
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         delete pst;
         return 0;
@@ -2250,10 +2409,10 @@ bool RunModalProxyPanel(HWND owner, WabAsio130* drv, ProxyPanelResult& result)
 
     const int sw = GetSystemMetrics(SM_CXSCREEN);
     const int sh = GetSystemMetrics(SM_CYSCREEN);
-    const int ww = 548;
-    const int wh = 598;
+    const int ww = 556;
+    const int wh = 560;
     /** 不使用 WS_EX_CONTROLPARENT，避免部分宿主内下拉列表被错误裁剪或无法绘制。 */
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, kClass, L"WAB130 代理输出", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, kClass, L"WAB130 控制面板", WS_POPUP | WS_CAPTION | WS_SYSMENU,
                              (sw - ww) / 2, (sh - wh) / 2, ww, wh, owner, nullptr, hi, ps);
 
     if (h == nullptr)
